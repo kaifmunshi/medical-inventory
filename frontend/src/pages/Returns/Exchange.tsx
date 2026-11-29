@@ -193,7 +193,11 @@ export default function Exchange() {
         child_unit_name: item.child_unit_name || null, conversion_qty: item.conversion_qty || null,
         loose_sale_enabled: Boolean(item.loose_sale_enabled),
       })))
-      setReleasedQtyByItemId(Object.fromEntries((details.bill?.items || []).map((item: any) => [Number(item.item_id), Number(item.quantity || 0)])))
+      setReleasedQtyByItemId((details.bill?.items || []).reduce((released: Record<number, number>, item: any) => {
+        const itemId = Number(item.item_id)
+        released[itemId] = Number(released[itemId] || 0) + Number(item.quantity || 0)
+        return released
+      }, {}))
       setExDiscount(Number(details.bill?.discount_percent || 0))
       setExchangeDate(String(row.created_at || '').slice(0, 10))
       const mode = row.payment_mode || 'cash'
@@ -409,10 +413,11 @@ export default function Exchange() {
     [add]
   )
 
-  const reservedReplacementStock = useMemo(() => Object.fromEntries(add.map((row) => [
-    row.inventory_lot_id ? `lot:${row.inventory_lot_id}` : `item:${row.item_id}`,
-    Number(row.qty || 0),
-  ])), [add])
+  const reservedReplacementStock = useMemo(() => add.reduce<Record<string, number>>((reserved, row) => {
+    const key = row.inventory_lot_id ? `lot:${row.inventory_lot_id}` : `item:${row.item_id}`
+    reserved[key] = Number(reserved[key] || 0) + Number(row.qty || 0)
+    return reserved
+  }, {}), [add])
 
   function updateReplacementQty(index: number, rawValue: string) {
     if (rawValue === '') {

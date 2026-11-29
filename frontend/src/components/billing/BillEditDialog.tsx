@@ -42,6 +42,7 @@ type EditLine = {
   persisted_line_total?: number
   persisted_quantity?: number
   persisted_unit_price?: number
+  original_quantity?: number
   stock?: number
   inventory_lot_id?: number | null
   opened_from_lot_id?: number | null
@@ -97,9 +98,16 @@ function itemStockText(it: any) {
   return `${Number(it?.stock || 0)}${unit ? ` ${unit}` : ''}`
 }
 
-function editItemStockMeta(it: any) {
+function editItemStockMeta(it: any, reservedElsewhere = 0) {
   if (it?.stock === undefined) return itemKindLabel(it)
-  return `stock: ${itemStockText(it)}`
+  const remaining = Math.max(
+    0,
+    Number(it.stock || 0)
+      + Number(it.original_quantity || 0)
+      - Number(it.quantity || 0)
+      - Number(reservedElsewhere || 0),
+  )
+  return `stock: ${itemStockText({ ...it, stock: remaining })}`
 }
 
 function canOpenForLoose(it: any) {
@@ -437,6 +445,15 @@ export default function BillEditDialog({
     open &&
     (hasEditCategoryFilter || hasReadyEditSearchTerm)
   )
+  const originalQuantityByItemId = useMemo(() => {
+    const quantities = new Map<number, number>()
+    for (const item of bill?.items || []) {
+      const itemId = Number(item?.item_id || 0)
+      if (!itemId) continue
+      quantities.set(itemId, Number(quantities.get(itemId) || 0) + Number(item?.quantity || 0))
+    }
+    return quantities
+  }, [bill])
 
   useEffect(() => {
     if (!open) {
@@ -465,6 +482,7 @@ export default function BillEditDialog({
         persisted_line_total: round2(Number(it.line_total || 0)),
         persisted_quantity: qty,
         persisted_unit_price: custom,
+        original_quantity: qty,
         inventory_lot_id: it.inventory_lot_id ?? null,
         opened_from_lot_id: it.opened_from_lot_id ?? null,
         is_loose_stock: Boolean(it.is_loose_stock),
@@ -683,7 +701,29 @@ export default function BillEditDialog({
 
   const editSuggestionItems = useMemo(() => {
     if (!canSearchEditItems) return []
-    const out = [...(((qEditItems.data as any)?.items || []) as any[])]
+    const quantitiesByItemId = new Map<number, { original: number; draft: number }>()
+    for (const line of editItems) {
+      const itemId = Number(line.item_id)
+      if (!itemId) continue
+      const quantities = quantitiesByItemId.get(itemId) || { original: 0, draft: 0 }
+      quantities.original = Number(originalQuantityByItemId.get(itemId) || 0)
+      quantities.draft += Number(line.quantity || 0)
+      quantitiesByItemId.set(itemId, quantities)
+    }
+
+    const out = (((qEditItems.data as any)?.items || []) as any[]).map((item) => {
+      const itemId = Number(item.id)
+      const quantities = quantitiesByItemId.get(itemId) || {
+        original: Number(originalQuantityByItemId.get(itemId) || 0),
+        draft: 0,
+      }
+      return {
+        ...item,
+        // Current inventory already excludes the quantity on the saved bill. Give
+        // that quantity back before reserving the quantities in the edit draft.
+        stock: Math.max(0, Number(item.stock || 0) + quantities.original - quantities.draft),
+      }
+    })
     out.sort((a: any, b: any) => {
       const an = String(a?.name ?? '').toLowerCase()
       const bn = String(b?.name ?? '').toLowerCase()
@@ -699,7 +739,7 @@ export default function BillEditDialog({
       return da.localeCompare(db)
     })
     return out
-  }, [canSearchEditItems, qEditItems.data])
+  }, [canSearchEditItems, qEditItems.data, editItems, originalQuantityByItemId])
   const editSuggestionTotal = Number((qEditItems.data as any)?.total || 0)
   const editSuggestionStart = editSuggestionItems.length > 0 ? editSuggestionPage * EDIT_SUGGESTIONS_PAGE_SIZE + 1 : 0
   const editSuggestionEnd = editSuggestionItems.length > 0 ? editSuggestionPage * EDIT_SUGGESTIONS_PAGE_SIZE + editSuggestionItems.length : 0
@@ -714,9 +754,10 @@ export default function BillEditDialog({
 
   useEffect(() => {
     if (!open) return
-    if (!editSuggestionItems.length) return
+    const metadataItems = (((qEditItems.data as any)?.items || []) as any[])
+    if (!metadataItems.length) return
     const metaByItemId = new Map<number, any>()
-    for (const it of editSuggestionItems) {
+    for (const it of metadataItems) {
       metaByItemId.set(Number(it.id), it)
     }
     setEditItems((prev) =>
@@ -739,7 +780,7 @@ export default function BillEditDialog({
         }
       })
     )
-  }, [open, editSuggestionItems])
+  }, [open, qEditItems.data])
 
   function addItemToEdit(it: any) {
     const itemId = Number(it.id)
@@ -768,6 +809,7 @@ export default function BillEditDialog({
           quantity: 1,
           custom_unit_price: Number(it.mrp || 0),
           item_discount_percent: 0,
+          original_quantity: Number(originalQuantityByItemId.get(itemId) || 0),
           stock: Number(it.stock || 0),
           inventory_lot_id: it.inventory_lot_id ?? null,
           opened_from_lot_id: it.opened_from_lot_id ?? null,
@@ -794,6 +836,39 @@ export default function BillEditDialog({
     setEditDiscountDraftByRow({})
     setEditFinalManuallyEdited(false)
     setEditItems((prev) => prev.filter((_, i) => i !== idx))
+  }
+
+  function setEditItemQuantity(idx: number, rawValue: string) {
+    const requested = Math.max(0, Math.floor(Number(rawValue || 0)))
+    setEditFinalManuallyEdited(false)
+    setEditItems((prev) => prev.map((line, i) => {
+      if (i !== idx) return line
+      const reservedElsewhere = prev.reduce((total, other, otherIndex) => (
+        otherIndex !== idx && Number(other.item_id) === Number(line.item_id)
+          ? total + Number(other.quantity || 0)
+          : total
+      ), 0)
+      const maximum = line.stock === undefined
+        ? requested
+        : Math.max(
+          0,
+          Number(line.stock || 0) + Number(line.original_quantity || 0) - reservedElsewhere,
+        )
+      const quantity = Math.min(requested, maximum)
+      if (requested > maximum) {
+        toast.push(
+          `Only ${maximum} unit${maximum === 1 ? '' : 's'} of ${line.item_name} are available. Quantity was reduced to ${maximum}.`,
+          'warning',
+        )
+      }
+      return {
+        ...line,
+        quantity,
+        persisted_line_total: undefined,
+        persisted_quantity: undefined,
+        persisted_unit_price: undefined,
+      }
+    }))
   }
 
   function setEditUnitPrice(idx: number, v: number) {
@@ -1403,7 +1478,11 @@ export default function BillEditDialog({
                             <Typography variant="caption" color="text.secondary">
                               {[
                                 `Brand: ${String(it.brand || '').trim() || '-'}`,
-                                editItemStockMeta(it),
+                                editItemStockMeta(it, editItems.reduce((total, other, otherIndex) => (
+                                  otherIndex !== idx && Number(other.item_id) === Number(it.item_id)
+                                    ? total + Number(other.quantity || 0)
+                                    : total
+                                ), 0)),
                               ].filter(Boolean).join(' | ')}
                             </Typography>
                           </Stack>
@@ -1415,17 +1494,7 @@ export default function BillEditDialog({
                             size="small"
                             type="number"
                             value={it.quantity}
-                            onChange={(e) => {
-                              const qty = Number(e.target.value || 0)
-                              setEditFinalManuallyEdited(false)
-                              setEditItems((prev) => prev.map((x, i) => (i === idx ? {
-                                ...x,
-                                quantity: qty,
-                                persisted_line_total: undefined,
-                                persisted_quantity: undefined,
-                                persisted_unit_price: undefined,
-                              } : x)))
-                            }}
+                            onChange={(e) => setEditItemQuantity(idx, e.target.value)}
                             onWheel={blurOnWheel}
                             onFocus={(e) => e.target.select()}
                             sx={{ width: 72, ...GRID_INPUT_SX, ...noSpinnerSx }}

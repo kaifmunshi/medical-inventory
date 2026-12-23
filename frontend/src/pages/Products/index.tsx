@@ -1,3 +1,5 @@
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Autocomplete,
@@ -199,7 +201,7 @@ export default function ProductsPage() {
       notifyProductMasterChanged()
       closeForm()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to save product'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to save product'), 'error'),
   })
 
   const updateM = useMutation({
@@ -212,7 +214,7 @@ export default function ProductsPage() {
       notifyProductMasterChanged()
       closeForm()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update product'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update product'), 'error'),
   })
 
   const deleteM = useMutation({
@@ -226,7 +228,7 @@ export default function ProductsPage() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       notifyProductMasterChanged()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to delete product'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to delete product'), 'error'),
   })
 
   const restoreM = useMutation({
@@ -240,7 +242,7 @@ export default function ProductsPage() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       notifyProductMasterChanged()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to restore product'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to restore product'), 'error'),
   })
 
   const mergeM = useMutation({
@@ -260,7 +262,7 @@ export default function ProductsPage() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       notifyProductMasterChanged()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to merge product'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to merge product'), 'error'),
   })
 
   const addStockM = useMutation({
@@ -272,7 +274,7 @@ export default function ProductsPage() {
       queryClient.invalidateQueries({ queryKey: ['billing-items'] })
       queryClient.invalidateQueries({ queryKey: ['lots'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add quantity'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add quantity'), 'error'),
   })
 
   const categories = categoriesQ.data || []
@@ -286,7 +288,7 @@ export default function ProductsPage() {
       setNewBrandName('')
       setBrandDialogOpen(false)
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add brand'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add brand'), 'error'),
   })
 
   const createCategoryM = useMutation({
@@ -300,7 +302,7 @@ export default function ProductsPage() {
       setNewCategoryName('')
       setCategoryDialogOpen(false)
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add category'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add category'), 'error'),
   })
 
   const brandNames = (brandsQ.data || []).map((brand) => brand.name)
@@ -429,7 +431,8 @@ export default function ProductsPage() {
       try {
         const ok = await confirmSimilarProductCreate(payload)
         if (ok) createM.mutate(payload)
-      } catch (err: any) {
+      } catch (caught) {
+        const err = requestError(caught)
         toast.push(String(err?.response?.data?.detail || err?.message || 'Could not check similar products'), 'error')
       }
     }

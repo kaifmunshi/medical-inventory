@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Box,
@@ -97,7 +98,7 @@ function AuditDetail({ id, onBack }: { id: number; onBack: () => void }) {
       qc.invalidateQueries({ queryKey: ['dash-inventory'] })
       toast.push('Audit finalized and ledger updated!', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to finalize audit'
       toast.push(msg, 'error')
     },

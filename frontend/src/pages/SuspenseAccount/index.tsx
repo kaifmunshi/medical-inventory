@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useMemo, useState } from 'react'
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined'
 import AddIcon from '@mui/icons-material/Add'
@@ -328,7 +329,7 @@ export default function SuspenseAccountPage() {
       queryClient.invalidateQueries({ queryKey: ['cashbook'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Could not save suspense entry'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Could not save suspense entry'), 'error'),
   })
 
   const saleTotal = saleLines.reduce(
@@ -364,7 +365,7 @@ export default function SuspenseAccountPage() {
       queryClient.invalidateQueries({ queryKey: ['cashbook'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Could not convert suspense receipt'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Could not convert suspense receipt'), 'error'),
   })
 
   function openSaleConversion() {

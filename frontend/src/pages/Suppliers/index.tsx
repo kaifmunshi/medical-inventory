@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useState } from 'react'
 import {
   Box,
@@ -60,7 +61,7 @@ export default function SuppliersPage() {
       resetForm()
       setOpen(false)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to create supplier'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to create supplier'), 'error'),
   })
 
   const updateM = useMutation({
@@ -70,7 +71,7 @@ export default function SuppliersPage() {
       resetForm()
       setEditTarget(null)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to update supplier'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to update supplier'), 'error'),
   })
 
   function resetForm() {

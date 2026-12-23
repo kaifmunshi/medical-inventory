@@ -1,3 +1,4 @@
+import type { RequestError } from '../lib/requestError'
 // F:\medical-inventory\frontend\src\pages\Dashboard.tsx
 import { useMemo, useState, useEffect } from 'react'
 import {
@@ -572,7 +573,7 @@ const { returnsTodayCash, returnsTodayOnline, returnsTodayTotal, returnsTodayCre
       qc.invalidateQueries({ queryKey: ['dash-cashbook-history'] })
       qc.invalidateQueries({ queryKey: ['dash-cashbook-history-summary'] })
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add cashbook entry'), 'error')
     },
   })
@@ -1112,7 +1113,7 @@ const { returnsTodayCash, returnsTodayOnline, returnsTodayTotal, returnsTodayCre
                 </TableRow>
               </TableHead>
               <TableBody>
-                {lowStockItems.map((it: any) => (
+                {lowStockItems.map((it) => (
                   <TableRow key={it._key}>
                     <TableCell>{it.name}</TableCell>
                     <TableCell>{it.brand || '-'}</TableCell>

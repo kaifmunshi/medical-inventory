@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Autocomplete,
@@ -268,7 +269,7 @@ export default function JournalEntryPage() {
       queryClient.invalidateQueries({ queryKey: ['journal-vouchers'] })
       queryClient.invalidateQueries({ queryKey: ['voucher-day-book'] })
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Journal save failed'
       if (msg !== 'Journal entry is incomplete') toast.push(String(msg), 'error')
     },
@@ -282,7 +283,7 @@ export default function JournalEntryPage() {
       queryClient.invalidateQueries({ queryKey: ['voucher-day-book'] })
       if (editingId) resetForm()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Delete failed'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Delete failed'), 'error'),
   })
 
   const restoreM = useMutation({
@@ -292,7 +293,7 @@ export default function JournalEntryPage() {
       queryClient.invalidateQueries({ queryKey: ['journal-vouchers'] })
       queryClient.invalidateQueries({ queryKey: ['voucher-day-book'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Restore failed'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Restore failed'), 'error'),
   })
 
   const createLedgerM = useMutation({
@@ -309,7 +310,7 @@ export default function JournalEntryPage() {
       queryClient.invalidateQueries({ queryKey: ['journal-ledgers'] })
       resetLedgerDialog()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Ledger creation failed'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Ledger creation failed'), 'error'),
   })
 
   function saveLedgerFromDialog() {

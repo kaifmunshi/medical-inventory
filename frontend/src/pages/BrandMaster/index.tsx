@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useMemo, useState } from 'react'
 import {
   Box,
@@ -54,7 +55,7 @@ export default function BrandMasterPage() {
       setOpen(false)
       setName('')
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to save brand'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to save brand'), 'error'),
   })
 
   const updateM = useMutation({
@@ -65,7 +66,7 @@ export default function BrandMasterPage() {
       setEditTarget(null)
       setName('')
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update brand'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update brand'), 'error'),
   })
 
   const rows = useMemo(() => {

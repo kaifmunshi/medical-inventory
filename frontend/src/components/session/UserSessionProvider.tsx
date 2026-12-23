@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Alert,
@@ -256,7 +257,7 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
       setUnlockPin('')
       toast.push(`Signed in as ${nextSession.user.name}`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.message || 'Failed to sign in'), 'error')
     },
   })
@@ -276,7 +277,7 @@ export function UserSessionProvider({ children }: { children: ReactNode }) {
       setUnlockPin('')
       toast.push('Unlocked', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.message || 'Invalid PIN'), 'error')
     },
   })

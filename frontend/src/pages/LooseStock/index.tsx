@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Box,
@@ -108,7 +109,7 @@ export default function LooseStockPage() {
       setPacksToOpen('1')
       setNote('')
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to open pack'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to open pack'), 'error'),
   })
 
   const closeM = useMutation({
@@ -125,7 +126,7 @@ export default function LooseStockPage() {
       setPacksToClose('1')
       setCloseNote('')
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to close pack'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to close pack'), 'error'),
   })
 
   const lots = (lotsQ.data || []).filter((lot) => (

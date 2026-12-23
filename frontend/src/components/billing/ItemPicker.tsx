@@ -1,3 +1,6 @@
+import { billingGroupKey } from '../../lib/inventoryIdentity'
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 // F:\medical-inventory\frontend\src\components\billing\ItemPicker.tsx
 import { useEffect, useState } from 'react'
 import {
@@ -29,6 +32,8 @@ export interface PickerItem {
   mrp: number
   stock: number
   brand?: string | null
+  category_id?: number | null
+  category_name?: string | null
   expiry_date?: string | null
   inventory_lot_id?: number | null
   opened_from_lot_id?: number | null
@@ -55,13 +60,6 @@ function toIsoDateOnly(exp?: string | null) {
   return s.length > 10 ? s.slice(0, 10) : s
 }
 
-function buildGroupKey(it: any) {
-  const name = String(it?.name ?? '').trim().toLowerCase()
-  const brand = String(it?.brand ?? '').trim().toLowerCase()
-  const kind = it?.is_loose_stock ? 'loose' : 'pack'
-  if (it?.loose_sale_enabled || it?.is_loose_stock) return `${name}__${brand}__${kind}__${it?.id}`
-  return `${name}__${brand}__${kind}`
-}
 
 function usesUnitSplit(it: any) {
   return Boolean(it?.loose_sale_enabled || it?.is_loose_stock)
@@ -113,6 +111,7 @@ function findOpenedLooseItem(rows: any[], parent: any, looseItemId?: number | nu
     Boolean(row?.is_loose_stock) &&
     Number(row?.stock || 0) > 0 &&
     String(row?.name || '').trim().toLowerCase() === nameKey &&
+    Number(row?.category_id ?? 0) === Number(parent?.category_id ?? 0) &&
     String(row?.brand || '').trim().toLowerCase() === brandKey
   )) || null
 }
@@ -198,7 +197,8 @@ export default function ItemPicker({
           categoryId ? { category_id: Number(categoryId) } : undefined,
           { signal },
         )
-      } catch (err: any) {
+      } catch (caught) {
+        const err = requestError(caught)
         if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError') throw err
         const msg = err?.response?.data?.detail || err?.message || 'Failed to load items'
         toast.push(String(msg), 'error')
@@ -229,7 +229,7 @@ export default function ItemPicker({
     const byGroup = new Map<string, PickerItem[]>()
 
     for (const it of all) {
-      const key = buildGroupKey(it)
+      const key = billingGroupKey(it)
       const arr = byGroup.get(key) ?? []
       arr.push(it)
       byGroup.set(key, arr)
@@ -313,14 +313,14 @@ export default function ItemPicker({
       setOpenDraftItem(null)
       setOpenDraftQty('1')
       if (loose) {
-        onPick(loose)
+        onPick({ ...loose, stock: availableStock(loose) })
         toast.push(`Opened ${packs} parent unit(s) and added loose stock to the bill.`, 'success')
         onClose()
       } else {
         toast.push(`Opened ${packs} parent unit(s). Search again and select the loose row.`, 'success')
       }
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Could not open parent unit'
       toast.push(String(msg), 'error')
     },
@@ -419,7 +419,7 @@ export default function ItemPicker({
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, width: '100%' }}>
                   <ListItemText
                     primary={`${it.name}${itemKindLabel(it) ? ` — ${itemKindLabel(it)}` : ''} — ₹${it.mrp}`}
-                    secondary={`#${it.id} • Stock: ${itemStockText({ ...it, stock: availableStock(it) })}${it.brand ? ` • ${it.brand}` : ''} • Exp: ${formatExpiry(
+                    secondary={`#${it.id} • Stock: ${itemStockText({ ...it, stock: availableStock(it) })}${it.brand ? ` • ${it.brand}` : ''}${it.category_name ? ` • ${it.category_name}` : ''} • Exp: ${formatExpiry(
                       it.expiry_date
                     )}${availableStock(it) <= 0 ? ' • Out of stock' : ''}`}
                   />

@@ -1,3 +1,6 @@
+import ReturnsReport from '../Reports/ReturnsReport'
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 // F:\medical-inventory\frontend\src\pages\Returns\index.tsx
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -16,7 +19,7 @@ import {
   TextField,
   Typography,
 } from '@mui/material'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import DeleteIcon from '@mui/icons-material/Delete'
 import VisibilityIcon from '@mui/icons-material/Visibility'
 
@@ -26,6 +29,7 @@ import { fetchDebtorLedger, fetchParty, fetchPartyReceipts } from '../../service
 import { useToast } from '../../components/ui/Toaster'
 import BillPickerDialog from '../../components/billing/BillPickerDialog'
 import type { Customer, Party } from '../../lib/types'
+import { invalidateFinancialQueries } from '../../lib/financialQueries'
 
 type BillLine = {
   item_id: number
@@ -50,7 +54,7 @@ type Row = {
   remaining_value?: number
 }
 
-type RefundMode = 'cash' | 'online' | 'split' | 'credit'
+type RefundMode = 'customer_credit' | 'cash' | 'online' | 'split' | 'credit'
 const RETURN_ROUND_TOLERANCE = 20
 type PriorReturn = {
   refund_cash?: number
@@ -125,6 +129,7 @@ function parseCustomerFromNotes(raw: string): Pick<Customer, 'name' | 'phone' | 
 }
 
 export default function Returns() {
+  const queryClient = useQueryClient()
   const toast = useToast()
 
   const [query, setQuery] = useState('')
@@ -264,9 +269,9 @@ export default function Returns() {
     const paidOnline = clamp2(Math.max(0, Number(bill?.payment_online || 0)))
     const usedCash = clamp2(priorReturns.reduce((sum, row) => sum + Number(row.refund_cash || 0), 0))
     const usedOnline = clamp2(priorReturns.reduce((sum, row) => sum + Number(row.refund_online || 0), 0))
-    const originalCashAvailable = clamp2(Math.max(0, paidCash - usedCash))
-    const originalOnlineAvailable = clamp2(Math.max(0, paidOnline - usedOnline))
-    const refundablePaid = clamp2(originalCashAvailable + originalOnlineAvailable)
+    const refundablePaid = clamp2(Math.max(0, paidCash + paidOnline - usedCash - usedOnline))
+    const originalCashAvailable = clamp2(Math.min(refundablePaid, Math.max(0, paidCash - usedCash)))
+    const originalOnlineAvailable = clamp2(refundablePaid - originalCashAvailable)
     const positiveRounding = clamp2(Math.max(0, total - computedRefund))
     const availableCash = mode === 'cash'
       ? clamp2(Math.min(total, refundablePaid + positiveRounding))
@@ -280,7 +285,7 @@ export default function Returns() {
     ))
     // Cash/online/split are explicit direct-refund choices. Only the credit
     // choice should reduce the source bill's outstanding balance first.
-    const credit = mode === 'credit' ? clamp2(Math.min(total, outstanding)) : 0
+    const credit = mode === 'customer_credit' ? total : mode === 'credit' ? clamp2(Math.min(total, outstanding)) : 0
     let remaining = clamp2(total - credit)
     let cash = 0
     let online = 0
@@ -349,13 +354,14 @@ export default function Returns() {
   useEffect(() => {
     // A paid bill has nothing for the Credit option to adjust. Do not retain a
     // now-hidden credit selection when the user loads a different bill.
+    if (mode === 'customer_credit' && !(bill?.customer_id || bill?.party_id)) setMode('cash')
     if (mode === 'credit' && settlementPreview.outstanding <= 0) setMode('cash')
-  }, [mode, settlementPreview.outstanding])
+  }, [mode, settlementPreview.outstanding, bill])
 
   useEffect(() => {
     // Credit is based on the exact returned-item value. Manual cash round-off
     // is intentionally available only for money refunded directly.
-    if (mode === 'credit' && clamp2(finalRefund) !== computedRefund) {
+    if ((mode === 'credit' || mode === 'customer_credit') && clamp2(finalRefund) !== computedRefund) {
       setFinalTouched(false)
       setFinalRefund(computedRefund)
     }
@@ -399,6 +405,7 @@ export default function Returns() {
   async function loadBill(): Promise<LoadResult> {
     try {
       const res = await refetch()
+      if (res.error) throw res.error
       let b = res.data
 
       if (!b) {
@@ -422,23 +429,13 @@ export default function Returns() {
         return { ok: false, error: 'Deleted bill cannot be used for return' }
       }
 
-      let remById: Record<number, number> = {}
-      let summaryById: Record<number, any> = {}
-      let billReturns: PriorReturn[] = []
-      let account: CustomerBalanceAccount | null = null
-      try {
-        const summary = await getReturnSummary(Number(b.id))
-        summaryById = Object.fromEntries((summary || []).map((s: any) => [Number(s.item_id), s]))
-        remById = Object.fromEntries((summary || []).map((s: any) => [Number(s.item_id), Number(s.remaining)]))
-        billReturns = await listReturns({ source_bill_id: Number(b.id), limit: 500 })
-        account = await loadBalanceAccountForBill(b)
-      } catch (e) {
-        remById = {}
-        summaryById = {}
-        billReturns = []
-        account = null
-        console.error('getReturnSummary failed', e)
-      }
+      const [summary, billReturns, account] = await Promise.all([
+        getReturnSummary(Number(b.id)),
+        listReturns({ source_bill_id: Number(b.id), limit: 500, sales_only: true }),
+        loadBalanceAccountForBill(b).catch(() => null),
+      ])
+      const summaryById = Object.fromEntries(summary.map((s) => [Number(s.item_id), s]))
+      const remById = Object.fromEntries(summary.map((s) => [Number(s.item_id), Number(s.remaining)]))
 
       const lines: BillLine[] = (b.items || []).map((it: any): BillLine => {
         const itemId = Number(it.item_id)
@@ -486,7 +483,8 @@ export default function Returns() {
         billId: b.id,
         noItems: lines.length === 0,
       }
-    } catch (err: any) {
+    } catch (caught) {
+      const err = requestError(caught)
       const msg =
         err?.response?.data?.detail ||
         err?.response?.data?.message ||
@@ -531,6 +529,10 @@ export default function Returns() {
       })
     },
     onSuccess: () => {
+      void invalidateFinancialQueries(queryClient)
+      for (const root of ['rpt-returns', 'rpt-stock-items-page', 'rpt-stock-ledger-group', 'inventory-items', 'inventory-group', 'inventory-group-summary', 'stock-card-product-ledger', 'stock-card-batch-ledger', 'stock-card-reconciliation', 'inventory-autocomplete', 'billing-grid-items', 'billing-items', 'lots', 'dash-inventory-stats', 'customer-returns', 'accounting-vouchers']) {
+        void queryClient.invalidateQueries({ queryKey: [root] })
+      }
       toast.push('Sales return created', 'success')
 
       setRows(prev => prev.map(r => ({ ...r, qty: 0 })))
@@ -542,7 +544,7 @@ export default function Returns() {
 
       void loadBill()
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg =
         err?.response?.data?.detail ||
         err?.response?.data?.message ||
@@ -744,8 +746,11 @@ export default function Returns() {
                 <option value="cash">Cash refund</option>
                 <option value="online">Online refund</option>
                 <option value="split">Cash + Online refund</option>
+                <option value="customer_credit" disabled={!(bill?.customer_id || bill?.party_id)}>
+                  {bill?.customer_id || bill?.party_id ? 'Customer credit' : 'Customer credit (link customer first)'}
+                </option>
                 {settlementPreview.outstanding > 0 ? (
-                  <option value="credit">Credit</option>
+                  <option value="credit">Adjust bill outstanding</option>
                 ) : null}
               </TextField>
 
@@ -795,7 +800,7 @@ export default function Returns() {
                 type="number"
                 sx={{ width: 180 }}
                 value={finalRefund}
-                disabled={mode === 'credit'}
+                disabled={mode === 'credit' || mode === 'customer_credit'}
                 onChange={e => {
                   setFinalTouched(true)
                   setFinalRefund(Number(e.target.value || 0))
@@ -805,7 +810,7 @@ export default function Returns() {
 
               <Button
                 variant="outlined"
-                disabled={mode === 'credit'}
+                disabled={mode === 'credit' || mode === 'customer_credit'}
                 onClick={() => {
                   setFinalTouched(true)
                   setFinalRefund(v => clamp2((v || 0) - 5))
@@ -815,7 +820,7 @@ export default function Returns() {
               </Button>
               <Button
                 variant="outlined"
-                disabled={mode === 'credit'}
+                disabled={mode === 'credit' || mode === 'customer_credit'}
                 onClick={() => {
                   setFinalTouched(true)
                   setFinalRefund(v => clamp2((v || 0) + 5))
@@ -825,7 +830,7 @@ export default function Returns() {
               </Button>
               <Button
                 variant="outlined"
-                disabled={mode === 'credit'}
+                disabled={mode === 'credit' || mode === 'customer_credit'}
                 onClick={() => {
                   setFinalTouched(true)
                   setFinalRefund(round5Nearest(refund))
@@ -835,7 +840,7 @@ export default function Returns() {
               </Button>
               <Button
                 variant="text"
-                disabled={mode === 'credit'}
+                disabled={mode === 'credit' || mode === 'customer_credit'}
                 onClick={() => {
                   setFinalTouched(false)
                   setFinalRefund(clamp2(refund))
@@ -869,6 +874,8 @@ export default function Returns() {
                       ? `Rs ${money(settlementPreview.online)} will be refunded online. This does not adjust the bill's outstanding balance.`
                       : mode === 'split'
                         ? `The selected cash and online amounts will be refunded directly. This does not adjust the bill's outstanding balance.`
+                        : mode === 'customer_credit'
+                          ? `Rs ${money(settlementPreview.credit)} will be available in Customer Ledger for future bills or a refund. This bill stays unchanged.`
                         : settlementPreview.total > settlementPreview.outstanding
                           ? `Rs ${money(settlementPreview.credit)} will adjust the outstanding bill first; the remaining Rs ${money(settlementPreview.cash + settlementPreview.online)} will be refunded.`
                           : `Rs ${money(settlementPreview.credit)} will be credited against this bill's outstanding balance.`}
@@ -917,7 +924,7 @@ export default function Returns() {
                       <Chip size="small" label={`Advance Rs ${money(customerBalancePreview.advanceBefore)}`} variant="outlined" />
                     </Stack>
                     <Typography variant="body2" color="text.secondary">
-                      This return reduces customer receivable by Rs {money(customerBalancePreview.creditImpact)}.
+                      This return reduces the net customer balance by Rs {money(customerBalancePreview.creditImpact)}.
                       Cash Rs {money(customerBalancePreview.cashOut)} and online Rs {money(customerBalancePreview.onlineOut)} are paid back directly, so they do not remain as customer credit balance.
                     </Typography>
                   </>
@@ -931,7 +938,7 @@ export default function Returns() {
       <BillPickerDialog
         open={billPickerOpen}
         onClose={() => setBillPickerOpen(false)}
-        onPick={(b: any) => {
+        onPick={(b) => {
           setQuery(String(b.bill_number || b.id))
           setTimeout(() => {
             handleLoadClick()
@@ -1028,6 +1035,9 @@ export default function Returns() {
           <Button onClick={() => setBillViewOpen(false)}>Close</Button>
         </DialogActions>
       </Dialog>
+      <Paper sx={{ p: 2 }}>
+        <ReturnsReport salesOnly onSettlementChanged={(id) => { if (id && bill?.id === id) void loadBill() }} />
+      </Paper>
     </Stack>
   )
 }

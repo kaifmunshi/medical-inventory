@@ -1,3 +1,7 @@
+import { bookBalances } from '../../lib/bookBalances'
+import CalculateIcon from '@mui/icons-material/Calculate'
+import CashCounter from './CashCounter'
+import type { RequestError } from '../../lib/requestError'
 import { Fragment, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
@@ -51,7 +55,7 @@ import { fetchPurchaseReturns } from '../../services/purchaseReturns'
 import { listExchangeRecords, listReturns } from '../../services/returns'
 import { createParty, fetchParties, fetchReceipts, updatePartyReceipt } from '../../services/parties'
 import { toYMD } from '../../lib/date'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
 import { useToast } from '../../components/ui/Toaster'
 import { fetchFinancialYears } from '../../services/settings'
@@ -353,6 +357,7 @@ export default function CashbookPage() {
   const qc = useQueryClient()
   const toast = useToast()
   const today = useMemo(() => toYMD(new Date()), [])
+  const [countDate, setCountDate] = useState<string | null>(null)
   const [selectedDate, setSelectedDate] = useState(today)
   const [recordsFilter, setRecordsFilter] = useState<'DAY' | 'ALL'>('DAY')
   const [allView, setAllView] = useState<'ALL' | 'ALL_TIME' | 'WEEK' | 'MONTH' | 'CUSTOM'>('ALL')
@@ -382,7 +387,7 @@ export default function CashbookPage() {
   const [billOpen, setBillOpen] = useState(false)
   const [billLoading, setBillLoading] = useState(false)
   const [billDetail, setBillDetail] = useState<any | null>(null)
-  const [billEditOpen, setBillEditOpen] = useState(false)
+  const openBillEditor = useEditBill()
   const [editRow, setEditRow] = useState<any | null>(null)
   const [editType, setEditType] = useState<CashbookType>('RECEIPT')
   const [editDate, setEditDate] = useState(today)
@@ -420,8 +425,8 @@ export default function CashbookPage() {
   const debtorsQ = useQuery({ queryKey: ['cashbook-loan-debtors'], queryFn: () => fetchParties({ party_group: 'SUNDRY_DEBTOR', is_active: true }) })
   const returnLoansQ = useQuery({ queryKey: ['cashbook-return-loans', loanPartyId], queryFn: () => fetchLoans({ party_id: Number(loanPartyId), open_only: true }), enabled: entryType === 'LOAN_REPAYMENT' && Boolean(loanPartyId) })
   const editReturnLoansQ = useQuery({ queryKey: ['cashbook-edit-return-loans', editLoanPartyId], queryFn: () => fetchLoans({ party_id: Number(editLoanPartyId), open_only: false }), enabled: editType === 'LOAN_REPAYMENT' && Boolean(editLoanPartyId) })
-  const createClientM = useMutation({ mutationFn: () => createParty({ name: newClientName.trim(), phone: newClientPhone.trim() || undefined, party_group: 'SUNDRY_DEBTOR', notes: 'Loan-only borrower account' }), onSuccess: (party) => { if(newClientForEdit)setEditLoanPartyId(String(party.id));else setLoanPartyId(String(party.id)); setNewClientOpen(false); setNewClientForEdit(false); setNewClientName(''); setNewClientPhone(''); qc.invalidateQueries({ queryKey: ['cashbook-loan-debtors'] }); toast.push('Loan borrower account created', 'success') }, onError: (err:any) => toast.push(errorMessage(err, 'Failed to add borrower'), 'error') })
-  const editAdvanceM=useMutation({mutationFn:()=>updatePartyReceipt(Number(editAdvanceRow?.party_id),Number(editAdvanceRow?.receipt_id),{mode:editAdvanceRow?.receipt_mode||'cash',cash_amount:Number(editAdvanceCash),online_amount:Number(editAdvanceRow?.receipt_online||0),payment_date:editAdvanceDate,note:editAdvanceNote.trim()||undefined}),onSuccess:()=>{setEditAdvanceRow(null);qc.invalidateQueries({queryKey:['cashbook-receipts-day']});qc.invalidateQueries({queryKey:['cashbook-all-receipts']});qc.invalidateQueries({queryKey:['cashbook-day']});qc.invalidateQueries({queryKey:['cashbook-daily-summary']});qc.invalidateQueries({queryKey:['customer-receipts']});qc.invalidateQueries({queryKey:['customer-ledger']});toast.push('Customer advance receipt updated','success')},onError:(e:any)=>toast.push(errorMessage(e,'Failed to update customer receipt'),'error')})
+  const createClientM = useMutation({ mutationFn: () => createParty({ name: newClientName.trim(), phone: newClientPhone.trim() || undefined, party_group: 'SUNDRY_DEBTOR', notes: 'Loan-only borrower account' }), onSuccess: (party) => { if(newClientForEdit)setEditLoanPartyId(String(party.id));else setLoanPartyId(String(party.id)); setNewClientOpen(false); setNewClientForEdit(false); setNewClientName(''); setNewClientPhone(''); qc.invalidateQueries({ queryKey: ['cashbook-loan-debtors'] }); toast.push('Loan borrower account created', 'success') }, onError: (err: RequestError) => toast.push(errorMessage(err, 'Failed to add borrower'), 'error') })
+  const editAdvanceM=useMutation({mutationFn:()=>updatePartyReceipt(Number(editAdvanceRow?.party_id),Number(editAdvanceRow?.receipt_id),{mode:editAdvanceRow?.receipt_mode||'cash',cash_amount:Number(editAdvanceCash),online_amount:Number(editAdvanceRow?.receipt_online||0),payment_date:editAdvanceDate,note:editAdvanceNote.trim()||undefined}),onSuccess:()=>{setEditAdvanceRow(null);qc.invalidateQueries({queryKey:['cashbook-receipts-day']});qc.invalidateQueries({queryKey:['cashbook-all-receipts']});qc.invalidateQueries({queryKey:['cashbook-day']});qc.invalidateQueries({queryKey:['cashbook-daily-summary']});qc.invalidateQueries({queryKey:['customer-receipts']});qc.invalidateQueries({queryKey:['customer-ledger']});toast.push('Customer advance receipt updated','success')},onError: (e: RequestError)=>toast.push(errorMessage(e,'Failed to update customer receipt'),'error')})
 
   const allRange = useMemo(() => {
     if (allView === 'ALL_TIME') return { from: undefined, to: undefined }
@@ -442,6 +447,8 @@ export default function CashbookPage() {
     queryKey: ['cashbook-day', selectedDate],
     queryFn: () => getCashbookDay({ date: selectedDate }),
     enabled: recordsFilter === 'DAY',
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const qDayPayments = useQuery({
@@ -467,7 +474,7 @@ export default function CashbookPage() {
 
   const qDayPurchaseReturns = useQuery({
     queryKey: ['cashbook-purchase-returns-day', selectedDate],
-    queryFn: () => fetchPurchaseReturns({ from_date: selectedDate, to_date: selectedDate, limit: 1000 }),
+    queryFn: () => fetchPagedRows((limit, offset) => fetchPurchaseReturns({ from_date: selectedDate, to_date: selectedDate, limit, offset }), 1000),
     enabled: recordsFilter === 'DAY',
   })
 
@@ -618,7 +625,7 @@ export default function CashbookPage() {
         qc.invalidateQueries({ queryKey: ['cashbook-edit-return-loans'] })
       }
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(errorMessage(err, 'Failed to update entry'), 'error')
     },
   })
@@ -642,7 +649,7 @@ export default function CashbookPage() {
         qc.invalidateQueries({ queryKey: ['bankbook-cashbook-contra-all'] })
       }
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(errorMessage(err, 'Failed to delete entry'), 'error')
     },
   })
@@ -936,26 +943,17 @@ export default function CashbookPage() {
     enabled: recordsFilter === 'ALL' && allLedgerDates.length > 0,
   })
 
-  const dailySummaryByDate = useMemo(() => {
-    const out: Record<string, any> = {}
-    if (!allLedgerDates.length || !(qDailySummary.data || []).length) return out
-    let opening = Number(qDailySummary.data?.[0]?.opening_balance || 0)
-    for (const date of allLedgerDates) {
-      let receipts = 0, withdrawals = 0, expenses = 0
-      for (const row of ledgerRows as any[]) {
-        if (isoDate(row.created_at) !== date || String(row.entry_type || '').toUpperCase() === 'OPENING') continue
-        const type = String(row.entry_type || '').toUpperCase(); const value = Number(row.amount || 0)
-        if (type === 'RECEIPT' || type === 'LOAN_REPAYMENT') receipts += value
-        else if (type === 'WITHDRAWAL' || type === 'CONTRA') withdrawals += value
-        else expenses += value
-      }
-      const netChange = receipts - withdrawals - expenses
-      const closing = opening + netChange
-      out[date] = { date, opening_balance: opening, closing_balance: closing, summary: { receipts, withdrawals, expenses, cash_out: withdrawals + expenses, net_change: netChange } }
-      opening = closing
-    }
-    return out
-  }, [allLedgerDates, ledgerRows, qDailySummary.data])
+  const bookQueries = recordsFilter === 'DAY'
+    ? [qDay, qDayPayments, qDayReceipts, qDayPurchasePayments, qDayPurchaseReturns, qDayReturns, qDayExchanges, qDayBankbookContra]
+    : [qAllCashbook, qAllPayments, qAllReceipts, qAllPurchasePayments, qAllPurchaseReturns, qAllReturns, qAllExchanges, qAllBankbookContra, ...(allLedgerDates.length ? [qDailySummary] : [])]
+
+  const bookValuesLoading = bookQueries.some(query => query.isFetching)
+  const bookError = !bookValuesLoading && bookQueries.some(query => query.isError || query.isPaused)
+
+  const dailySummaryByDate = useMemo(
+    () => bookBalances(ledgerRows, allLedgerDates, qDailySummary.data?.[0]?.opening_balance),
+    [allLedgerDates, ledgerRows, qDailySummary.data],
+  )
 
   const runningBalanceByRow = useMemo(() => {
     const balances = new Map<any, number>()
@@ -1034,6 +1032,7 @@ export default function CashbookPage() {
 
   return (
     <Stack spacing={2}>
+      {countDate && <CashCounter key={countDate} date={countDate} onClose={() => setCountDate(null)} />}
       <Paper sx={{ p: 2 }}>
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ sm: 'center' }}>
           <Typography variant="h6" sx={{ fontWeight: 700 }}>
@@ -1194,19 +1193,23 @@ export default function CashbookPage() {
       </Paper>
 
       <Paper sx={{ p: 2 }}>
-        <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} flexWrap="wrap">
-          {recordsFilter === 'DAY' ? <Chip label={`Opening: Rs ${money(day?.opening_balance)}`} /> : null}
-          <Chip color="success" variant="outlined" label={`Receipts: Rs ${money(computed.receipts)}`} />
-          <Chip color="error" variant="outlined" label={`Expenses: Rs ${money(computed.expenses)}`} />
-          <Chip color="warning" variant="outlined" label={`Withdrawals: Rs ${money(computed.withdrawals)}`} />
+        <Stack direction={{ xs: 'column', sm: 'row' }} gap={1} flexWrap="wrap">
+          {recordsFilter === 'DAY' && (
+            <Button size="small" variant="outlined" startIcon={<CalculateIcon />} disabled={!selectedDate}
+              onClick={() => setCountDate(selectedDate)} sx={{ order: 1, ml: 'auto', flexShrink: 0 }}>Cash Calculator</Button>
+          )}
+          {recordsFilter === 'DAY' ? <Chip label={bookError ? 'Opening: Unavailable' : bookValuesLoading ? 'Opening: Loading…' : `Opening: Rs ${money(day?.opening_balance)}`} /> : null}
+          <Chip color="success" variant="outlined" label={bookError ? 'Receipts: Unavailable' : bookValuesLoading ? 'Receipts: Loading…' : `Receipts: Rs ${money(computed.receipts)}`} />
+          <Chip color="error" variant="outlined" label={bookError ? 'Expenses: Unavailable' : bookValuesLoading ? 'Expenses: Loading…' : `Expenses: Rs ${money(computed.expenses)}`} />
+          <Chip color="warning" variant="outlined" label={bookError ? 'Withdrawals: Unavailable' : bookValuesLoading ? 'Withdrawals: Loading…' : `Withdrawals: Rs ${money(computed.withdrawals)}`} />
           {recordsFilter === 'DAY' ? (
             <Chip
               color="primary"
-              label={`Closing: Rs ${money(Number(day?.closing_balance ?? Number(day?.opening_balance || 0) + computed.netChange))}`}
+              label={bookError ? 'Closing: Unavailable' : bookValuesLoading ? 'Closing: Loading…' : `Closing: Rs ${money(Number(day?.closing_balance ?? Number(day?.opening_balance || 0) + computed.netChange))}`}
               sx={{ fontWeight: 700 }}
             />
           ) : (
-            <Chip color="primary" label={`Net: Rs ${money(computed.netChange)}`} sx={{ fontWeight: 700 }} />
+            <Chip color="primary" label={bookError ? 'Net: Unavailable' : bookValuesLoading ? 'Net: Loading…' : `Net: Rs ${money(computed.netChange)}`} sx={{ fontWeight: 700 }} />
           )}
         </Stack>
       </Paper>
@@ -1361,24 +1364,13 @@ export default function CashbookPage() {
               </TableRow>
             </TableHead>
             <TableBody>
-              {(recordsFilter === 'DAY'
-                ? qDay.isLoading ||
-                  qDayPayments.isLoading ||
-                  qDayReceipts.isLoading ||
-                  qDayPurchasePayments.isLoading ||
-                  qDayReturns.isLoading ||
-                  qDayExchanges.isLoading ||
-                  qDayBankbookContra.isLoading
-                : qAllCashbook.isLoading ||
-                  qAllPayments.isLoading ||
-                  qAllReceipts.isLoading ||
-                  qAllPurchasePayments.isLoading ||
-                  qAllReturns.isLoading ||
-                  qAllExchanges.isLoading ||
-                  qAllBankbookContra.isLoading ||
-                  qDailySummary.isLoading) ? (
+              {bookValuesLoading || bookError ? (
                 <TableRow>
-                  <TableCell colSpan={7}>Loading...</TableCell>
+                  <TableCell colSpan={7}>{bookError ? (
+                    <Alert severity="error" action={<Button onClick={() => bookQueries.forEach(q => { if (q.isError || q.isPaused) void q.refetch() })}>Retry</Button>}>
+                      Some transactions could not be loaded. Balances are unavailable.
+                    </Alert>
+                  ) : 'Loading…'}</TableCell>
                 </TableRow>
               ) : visibleRows.length === 0 ? (
                 <TableRow>
@@ -1406,10 +1398,12 @@ export default function CashbookPage() {
                       {showDayHeader ? (
                         <TableRow>
                           <TableCell colSpan={7} sx={{ bgcolor: '#edf4f1', borderTop: idx > 0 ? '2px solid rgba(0,0,0,0.65)' : undefined }}>
-                            <Stack direction={{ xs: 'column', md: 'row' }} spacing={1} alignItems={{ md: 'center' }}>
+                            <Stack direction={{ xs: 'column', md: 'row' }} gap={1} alignItems={{ md: 'center' }}>
                               <Typography variant="body2" sx={{ fontWeight: 800, minWidth: 120 }}>
                                 {date}
                               </Typography>
+                              <Button size="small" variant="outlined" startIcon={<CalculateIcon />}
+                                onClick={() => setCountDate(date)} sx={{ order: 1, ml: 'auto', flexShrink: 0 }}>Cash Calculator</Button>
                               {daySummary ? (
                                 <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} flexWrap="wrap">
                                   <Chip size="small" label={`Opening: Rs ${money(daySummary.opening_balance)}`} />
@@ -1565,7 +1559,7 @@ export default function CashbookPage() {
                 })
               )}
             </TableBody>
-            <TableFooter>
+            {!bookValuesLoading && !bookError && <TableFooter>
               <TableRow>
                 <TableCell colSpan={3}>
                   <b>Totals</b>
@@ -1592,7 +1586,7 @@ export default function CashbookPage() {
                   <TableCell align="right" sx={{ fontWeight: 800 }}>{money(ledgerClosingBalance)}</TableCell>
                 </TableRow>
               ) : null}
-            </TableFooter>
+            </TableFooter>}
           </Table>
         </TableContainer>
         <TablePagination
@@ -1708,7 +1702,7 @@ export default function CashbookPage() {
                     size="small"
                     variant="outlined"
                     startIcon={<EditIcon />}
-                    onClick={() => setBillEditOpen(true)}
+                    onClick={() => openBillEditor(billDetail?.id)}
                   >
                     Edit Bill
                   </Button>
@@ -1733,21 +1727,6 @@ export default function CashbookPage() {
           )}
         </DialogContent>
       </Dialog>
-      <BillEditDialog
-        open={billEditOpen}
-        bill={billDetail}
-        onClose={() => setBillEditOpen(false)}
-        onSaved={(updated) => {
-          setBillDetail(updated)
-          qc.invalidateQueries({ queryKey: ['cashbook-day', selectedDate] })
-          qc.invalidateQueries({ queryKey: ['cashbook-all-entries'] })
-          qc.invalidateQueries({ queryKey: ['cashbook-daily-summary'] })
-          qc.invalidateQueries({ queryKey: ['cashbook-payments-day'] })
-          qc.invalidateQueries({ queryKey: ['cashbook-all-payments'] })
-          qc.invalidateQueries({ queryKey: ['cashbook-receipts-day'] })
-          qc.invalidateQueries({ queryKey: ['cashbook-all-receipts'] })
-        }}
-      />
       <Dialog open={!!editRow} onClose={() => setEditRow(null)} fullWidth maxWidth="sm">
         <DialogTitle>Edit Cashbook Entry</DialogTitle>
         <DialogContent dividers>

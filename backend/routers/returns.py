@@ -1,9 +1,10 @@
 # F:\medical-inventory\backend\routers\returns.py
 
+import logging
 from fastapi import APIRouter, HTTPException, Query
 from typing import List, Optional, Dict
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlmodel import select
 from datetime import datetime
 from backend.accounting import sync_bill_vouchers
@@ -12,7 +13,7 @@ from backend.security import require_min_role
 from backend.utils.archive_rules import apply_archive_rules
 from backend.db import get_session
 from backend.models import (
-    Item, Product, InventoryLot, Bill, BillItem, BillItemAllocation, BillPayment, Customer, Party, PartyReceipt, ReceiptBillAdjustment, CustomerAdvanceRefund,
+    Item, Product, InventoryLot, Bill, BillItem, BillItemAllocation, BillPayment, Customer, Party, PartyReceipt, ReceiptBillAdjustment,
     Return, ReturnItem,
     ReturnCreate, ReturnOut, ReturnItemOut,
     AuditLog, AuditLogOut,
@@ -22,6 +23,8 @@ from backend.models import (
     ExchangeRecord,
     StockMovement,
 )
+from backend.return_credits import bill_credit_return_total, return_credit_amount
+from backend.advance_refunds import refunded_amount
 from backend.accounting import post_party_receipt_voucher, mark_voucher_deleted
 from backend.inventory_lot_sync import get_lot_for_item, item_stock_meta, sync_lot_quantity_for_item
 
@@ -99,10 +102,16 @@ def exchange_customer_party(session, source_bill: Optional[Bill]) -> Optional[Pa
 
 
 def sync_exchange_customer_credit(session, exchange: ExchangeRecord, source_bill: Optional[Bill], amount: float) -> None:
+    _sync_customer_credit(session, exchange.id, exchange.created_at, source_bill, amount, sales=False)
+
+
+def _sync_customer_credit(session, source_id, timestamp, source_bill, amount, *, sales):
+    source_column = PartyReceipt.sales_return_id if sales else PartyReceipt.exchange_id
+    label = "sales return" if sales else "exchange"
     amount = round2(max(0.0, float(amount or 0.0)))
-    receipt = session.exec(select(PartyReceipt).where(PartyReceipt.exchange_id == int(exchange.id or 0))).first()
+    receipt = session.exec(select(PartyReceipt).where(source_column == source_id)).first()
     party = exchange_customer_party(session, source_bill)
-    if amount > MONEY_EPSILON and not party:
+    if amount > 0 and (not party or party.party_group != "SUNDRY_DEBTOR"):
         raise HTTPException(status_code=400, detail="Customer credit requires a customer linked to the source bill")
     used = 0.0
     if receipt:
@@ -110,13 +119,13 @@ def sync_exchange_customer_credit(session, exchange: ExchangeRecord, source_bill
             payment = session.get(BillPayment, int(adjustment.bill_payment_id or 0)) if adjustment.bill_payment_id else None
             if not payment or not bool(getattr(payment, "is_deleted", False)):
                 used += float(adjustment.adjusted_amount or 0.0)
-        used += sum(float(row.amount or 0.0) for row in session.exec(select(CustomerAdvanceRefund).where(
-            CustomerAdvanceRefund.receipt_id == int(receipt.id or 0), CustomerAdvanceRefund.is_deleted == False,  # noqa: E712
-        )).all())
+        used += refunded_amount(session, int(receipt.id))
     used = round2(used)
-    if amount + MONEY_EPSILON < used:
+    if used and amount and party and receipt.party_id != party.id:
+        raise HTTPException(status_code=409, detail="Cannot transfer used credit to another customer")
+    if amount < used:
         raise HTTPException(status_code=409, detail=f"Credit already used: ₹{used:.2f}. Reverse its bill adjustments/refunds before reducing it.")
-    if amount <= MONEY_EPSILON:
+    if amount <= 0:
         if receipt:
             receipt.is_deleted = True
             receipt.deleted_at = now_ts()
@@ -126,15 +135,15 @@ def sync_exchange_customer_credit(session, exchange: ExchangeRecord, source_bill
         return
     if not receipt:
         receipt = PartyReceipt(
-            party_id=int(party.id), received_at=str(exchange.created_at), mode="credit",
+            party_id=int(party.id), received_at=timestamp, mode="credit",
             cash_amount=0.0, online_amount=0.0, credit_amount=amount,
-            total_amount=amount, unallocated_amount=amount, exchange_id=int(exchange.id or 0),
-            note=f"Customer credit from exchange #{exchange.id}", is_deleted=False,
+            total_amount=amount, unallocated_amount=amount, exchange_id=None if sales else source_id, sales_return_id=source_id if sales else None,
+            note=f"Customer credit from {label} #{source_id}", is_deleted=False,
         )
         session.add(receipt); session.flush()
     else:
         receipt.party_id = int(party.id)
-        receipt.received_at = str(exchange.created_at)
+        receipt.received_at = timestamp
         receipt.mode = "credit"
         receipt.cash_amount = receipt.online_amount = 0.0
         receipt.credit_amount = amount
@@ -242,7 +251,7 @@ def return_item_to_out(session, row: ReturnItem) -> ReturnItemOut:
 
 def infer_refund_mode(r: Return) -> str:
     stored = str(getattr(r, "refund_mode", "") or "").strip().lower()
-    if stored in {"cash", "online", "split", "credit"}:
+    if stored in {"cash", "online", "split", "credit", "customer_credit"}:
         return stored
     credit = round2(float(getattr(r, "credit_amount", 0.0) or 0.0))
     cash = round2(float(getattr(r, "refund_cash", 0.0) or 0.0))
@@ -258,17 +267,6 @@ def infer_refund_mode(r: Return) -> str:
     if online > 0:
         return "online"
     return "credit"
-
-
-def return_credit_amount(r: Return) -> float:
-    credit = round2(float(getattr(r, "credit_amount", 0.0) or 0.0))
-    if credit > 0:
-        return credit
-    cash = round2(float(getattr(r, "refund_cash", 0.0) or 0.0))
-    online = round2(float(getattr(r, "refund_online", 0.0) or 0.0))
-    if cash <= 0 and online <= 0:
-        return round2(float(getattr(r, "subtotal_return", 0.0) or 0.0))
-    return 0.0
 
 
 def bill_line_base_total(session, bill: Bill) -> float:
@@ -289,20 +287,6 @@ def exchange_return_ids_for_bill(session, bill_id: int) -> set[int]:
         select(ExchangeRecord.return_id).where(ExchangeRecord.source_bill_id == bill_id)
     ).all()
     return {int(row) for row in rows if row is not None}
-
-
-def bill_credit_return_total(session, bill_id: int) -> float:
-    exchange_return_ids = exchange_return_ids_for_bill(session, bill_id)
-    total = 0.0
-    rows = session.exec(select(Return).where(Return.source_bill_id == bill_id)).all()
-    for row in rows:
-        if row.id is None:
-            continue
-        if int(row.id) in exchange_return_ids:
-            total += round2(float(getattr(row, "credit_amount", 0.0) or 0.0))
-            continue
-        total += return_credit_amount(row)
-    return round2(total)
 
 
 def active_bill_payments(session, bill_id: int) -> List[BillPayment]:
@@ -420,6 +404,12 @@ def calculate_return_settlement(
     subtotal = round2(subtotal_return)
     rounding = round2(rounding_adjustment)
     settlement_total = round2(subtotal + rounding)
+    if refund_mode == "customer_credit":
+        if not bill or bill.is_deleted or not exchange_customer_party(session, bill):
+            raise HTTPException(status_code=400, detail="Link a customer to the bill before issuing customer credit")
+        if requested_cash or requested_online or rounding or subtotal <= 0:
+            raise HTTPException(status_code=400, detail="Customer credit requires the exact return value without cash, online or rounding")
+        return 0.0, 0.0, subtotal
     if settlement_total <= MONEY_EPSILON:
         return 0.0, 0.0, 0.0
     mode = str(refund_mode or "").strip().lower()
@@ -435,7 +425,7 @@ def calculate_return_settlement(
         ), credit)
 
     existing_id = int(existing_return.id) if existing_return and existing_return.id is not None else None
-    old_credit = return_credit_amount(existing_return) if existing_return else 0.0
+    old_credit = return_credit_amount(existing_return) if existing_return and existing_return.refund_mode != "customer_credit" else 0.0
     credit_capacity = round2(bill_outstanding_amount(bill) + old_credit)
 
     paid_cash, paid_online = bill_paid_channel_totals(session, bill)
@@ -446,7 +436,9 @@ def calculate_return_settlement(
     # user's selected refund mode controls how money is actually returned.
     # This permits an online-paid bill to be refunded in cash (and vice versa)
     # without silently changing the selected mode.
-    refundable_paid = round2(max(0.0, cash_available) + max(0.0, online_available))
+    refundable_paid = max(0.0, round2(cash_available + online_available))
+    cash_available = min(refundable_paid, max(0.0, cash_available))
+    online_available = round2(refundable_paid - cash_available)
     if mode == "cash":
         cash_available = round2(refundable_paid + max(0.0, rounding))
         online_available = 0.0
@@ -551,6 +543,14 @@ def apply_return_credit_to_bill(session, r: Return, old_credit_amount: float, ne
     sync_bill_vouchers(session, bill)
 
 
+def next_return_id(session):
+    # SQLite can reuse the last deleted row id. Keep audit and credit links unique.
+    current = session.exec(select(func.max(Return.id))).one()
+    historical = session.exec(select(func.max(AuditLog.entity_id)).where(
+        AuditLog.entity_type == "SALES_RETURN")).one()
+    return max(current or 0, historical or 0) + 1
+
+
 def return_to_out(session, r: Return) -> ReturnOut:
     items = session.exec(select(ReturnItem).where(ReturnItem.return_id == r.id)).all()
     return ReturnOut(
@@ -621,7 +621,7 @@ def charged_total_map_for_bill(session, bill_id: int) -> Dict[int, float]:
     credited_qty_by_item: Dict[int, int] = {}
     exchange_return_ids = exchange_return_ids_for_bill(session, bill_id)
     for ret in session.exec(select(Return).where(Return.source_bill_id == bill_id)).all():
-        if ret.id is None or int(ret.id) in exchange_return_ids:
+        if ret.id is None or ret.refund_mode == "customer_credit" or int(ret.id) in exchange_return_ids:
             continue
         credit_amount = return_credit_amount(ret)
         subtotal = round2(float(getattr(ret, "subtotal_return", 0.0) or 0.0))
@@ -702,9 +702,30 @@ def list_returns(
     from_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     to_date: Optional[str] = Query(None, description="YYYY-MM-DD (inclusive)"),
     source_bill_id: Optional[int] = Query(None),
+    sales_only: bool = False,
+    search: Optional[str] = None,
+    settlement: Optional[str] = None,
 ):
     with get_session() as session:
         stmt = select(Return)
+        if sales_only:
+            stmt = stmt.where(~select(ExchangeRecord.id).where(ExchangeRecord.return_id == Return.id).exists())
+        if settlement:
+            stmt = stmt.where(Return.refund_mode == settlement)
+        if search and search.strip():
+            term = search.strip().lstrip("#")
+            like = f"%{term}%"
+            filters = [
+                Return.notes.ilike(like),
+                Return.id.in_(select(ReturnItem.return_id).where(ReturnItem.item_name.ilike(like))),
+                Return.source_bill_id.in_(select(Bill.id).outerjoin(Customer, Bill.customer_id == Customer.id)
+                    .outerjoin(Party, Party.id == Bill.party_id).where(or_(
+                        Bill.bill_number.ilike(like), Customer.name.ilike(like), Party.name.ilike(like),
+                        Bill.notes.ilike(like)))),
+            ]
+            if term.isdecimal() and len(term) < 19:
+                filters.extend([Return.id == int(term), Return.source_bill_id == int(term)])
+            stmt = stmt.where(or_(*filters))
         if source_bill_id:
             stmt = stmt.where(Return.source_bill_id == int(source_bill_id))
         if from_date:
@@ -1349,6 +1370,7 @@ def undo_exchange(exchange_id: int):
             session.delete(row)
         for row in session.exec(select(BillItem).where(BillItem.bill_id == int(replacement_bill.id or 0))).all():
             session.delete(row)
+        session.flush()  # SQLite guards require all dependent rows to be gone first.
         session.delete(exchange)
         session.delete(ret)
         session.delete(replacement_bill)
@@ -1357,6 +1379,57 @@ def undo_exchange(exchange_id: int):
             sync_bill_vouchers(session, source_bill)
             session.commit()
         return {"exchange_id": exchange_id, "undone": True}
+
+
+@router.delete("/{return_id}")
+def undo_sales_return(return_id: int):
+    require_min_role("MANAGER", context="Sales return undo")
+    with get_session() as session:
+        row = session.get(Return, return_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="Sales return not found")
+        if session.exec(select(ExchangeRecord).where(ExchangeRecord.return_id == return_id)).first():
+            raise HTTPException(status_code=409, detail="Use Exchange History to undo an exchange")
+        assert_financial_year_unlocked(session, row.date_time, context="Sales return undo")
+        bill = session.get(Bill, row.source_bill_id) if row.source_bill_id else None
+        lines = session.exec(select(ReturnItem).where(ReturnItem.return_id == return_id)).all()
+        movements = session.exec(select(StockMovement).where(
+            StockMovement.ref_type == "RETURN", StockMovement.ref_id == return_id
+        )).all()
+        quantities = {}
+        restocked = {}
+        for line in lines:
+            quantities[line.item_id] = quantities.get(line.item_id, 0) + line.quantity
+        for movement in movements:
+            restocked[movement.item_id] = restocked.get(movement.item_id, 0) + movement.delta
+        if not quantities or quantities != restocked or any(m.reason != "RETURN" for m in movements):
+            raise HTTPException(status_code=409, detail="Stock movements do not match this return")
+        items = []
+        for item_id, qty in quantities.items():
+            item = session.get(Item, item_id)
+            if not item or qty <= 0 or item.stock < qty:
+                raise HTTPException(status_code=409, detail=f"Insufficient stock to undo return for batch #{item_id}")
+            items.append(item)
+        credit = 0 if row.refund_mode == "customer_credit" else return_credit_amount(row)
+        receipt = session.exec(select(PartyReceipt).where(PartyReceipt.sales_return_id == return_id)).first()
+        if receipt:
+            _sync_customer_credit(session, return_id, row.date_time, bill, 0, sales=True)
+        log_audit(session, entity_type="SALES_RETURN", entity_id=return_id, action="UNDO_RETURN",
+                  note=f"Undid sales return #{return_id}", details={"return": row.model_dump(), "items": quantities})
+        for item in items:
+            item.stock -= quantities[item.id]
+            session.add(item)
+            apply_archive_rules(session, item)
+            sync_lot_quantity_for_item(session, item)
+        for linked in [*lines, *movements]:
+            session.delete(linked)
+        session.flush()  # ReturnItem must be removed before its parent.
+        session.delete(row)
+        session.flush()
+        if credit:
+            apply_return_credit_to_bill(session, row, credit, 0)
+        session.commit()
+        return {"undone": True, "return_id": return_id}
 
 
 @router.get("/{return_id}", response_model=ReturnOut)
@@ -1385,7 +1458,7 @@ def get_return_history(return_id: int):
 def update_return_refund(return_id: int, payload: ReturnRefundUpdate):
     require_min_role("MANAGER", context="Sales return payment edit")
     mode = str(payload.refund_mode or "").strip().lower()
-    if mode not in {"cash", "online", "split", "credit"}:
+    if mode not in {"cash", "online", "split", "credit", "customer_credit"}:
         raise HTTPException(status_code=400, detail="Invalid refund_mode")
     if payload.refund_cash < 0 or payload.refund_online < 0:
         raise HTTPException(status_code=400, detail="Refund amounts cannot be negative")
@@ -1423,7 +1496,7 @@ def update_return_refund(return_id: int, payload: ReturnRefundUpdate):
 
         old_return_datetime = str(r.date_time)
         if (
-            old_mode == infer_refund_mode(r)
+            old_mode == mode
             and old_cash == rc
             and old_online == ro
             and old_credit_amount == new_credit_amount
@@ -1445,7 +1518,13 @@ def update_return_refund(return_id: int, payload: ReturnRefundUpdate):
                 movement.ts = new_return_datetime
                 session.add(movement)
         session.flush()
-        apply_return_credit_to_bill(session, r, old_credit_amount, new_credit_amount)
+        if "customer_credit" in (mode, old_mode):
+            _sync_customer_credit(session, r.id, r.date_time, bill,
+                                  new_credit_amount if mode == "customer_credit" else 0, sales=True)
+        old_adjustment = 0 if old_mode == "customer_credit" else old_credit_amount
+        new_adjustment = 0 if mode == "customer_credit" else new_credit_amount
+        if old_adjustment or new_adjustment:
+            apply_return_credit_to_bill(session, r, old_adjustment, new_adjustment)
         log_audit(
             session,
             entity_type="SALES_RETURN",
@@ -1584,7 +1663,7 @@ def get_exchange_by_return(return_id: int):
 def create_return(payload: ReturnCreate):
     if not payload.items:
         raise HTTPException(status_code=400, detail="Return must have at least one item")
-    if payload.refund_mode not in {"cash", "online", "split", "credit"}:
+    if payload.refund_mode not in {"cash", "online", "split", "credit", "customer_credit"}:
         raise HTTPException(status_code=400, detail="Invalid refund_mode")
     if payload.refund_cash < 0 or payload.refund_online < 0:
         raise HTTPException(status_code=400, detail="Refund amounts cannot be negative")
@@ -1720,6 +1799,7 @@ def create_return(payload: ReturnCreate):
         try:
             # ----- save Return header -----
             r = Return(
+                id=next_return_id(session),
                 date_time=return_datetime,
                 source_bill_id=payload.source_bill_id,
                 subtotal_return=subtotal_return,
@@ -1777,7 +1857,9 @@ def create_return(payload: ReturnCreate):
                 ))
 
             # If any part was credited to the source bill, adjust that bill's outstanding.
-            if credit_amount > MONEY_EPSILON and payload.source_bill_id:
+            if payload.refund_mode == "customer_credit":
+                _sync_customer_credit(session, r.id, r.date_time, bill, credit_amount, sales=True)
+            elif credit_amount > MONEY_EPSILON and payload.source_bill_id:
                 apply_return_credit_to_bill(session, r, 0.0, credit_amount)
 
             log_audit(
@@ -1809,7 +1891,8 @@ def create_return(payload: ReturnCreate):
             raise
         except Exception as e:
             session.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to create return: {e}")
+            logging.getLogger(__name__).exception("Failed to create return")
+            raise HTTPException(status_code=500, detail="Failed to create return") from e
 
         return return_to_out(session, r)
 
@@ -2046,6 +2129,7 @@ def create_exchange(payload: ExchangeCreate):
 
         # 4) Create Return + add stock, then create Bill + deduct stock
         ret = Return(
+            id=next_return_id(session),
             date_time=exchange_datetime,
             source_bill_id=payload.source_bill_id,
             subtotal_return=return_subtotal,

@@ -60,6 +60,7 @@ export default function Reports() {
     q: string
     billId: number | null
     stockName: string
+    stockCategory?: number
     stockBrand: string
     stockView: string
     stockReason: string
@@ -81,6 +82,7 @@ export default function Reports() {
       q: searchParams.get('q') || '',
       billId: Number(searchParams.get('bill_id') || 0) || null,
       stockName: (searchParams.get('stock_name') || '').trim(),
+      stockCategory: searchParams.has('stock_category') ? Number(searchParams.get('stock_category')) : undefined,
       stockBrand: (searchParams.get('stock_brand') || '').trim(),
       stockView: (searchParams.get('stock_view') || '').trim(),
       stockReason: (searchParams.get('stock_reason') || '').trim(),
@@ -283,6 +285,7 @@ export default function Reports() {
             initialSearch={incomingState.q}
             initialReason={incomingState.stockReason}
             focusName={incomingState.stockName}
+            focusCategory={incomingState.stockCategory}
             focusBrand={incomingState.stockBrand}
             autoOpenLedger={incomingState.stockView === 'ledger'}
             autoOpenReconcile={incomingState.openReconcile}

@@ -1,5 +1,6 @@
 # F:\medical-inventory\backend\routers\billing.py
 
+import logging
 from fastapi import APIRouter, HTTPException, Query
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -10,12 +11,14 @@ from pydantic import BaseModel
 from sqlmodel import select
 from sqlalchemy import or_, exists, func, cast
 from sqlalchemy.types import Integer, Float
+from backend.advance_refunds import refunded_amount
 from backend.accounting import mark_voucher_deleted, post_bill_payment_voucher, post_party_receipt_voucher, sync_bill_related_vouchers, sync_bill_vouchers
 from backend.controls import assert_financial_year_unlocked, get_active_financial_year, log_audit, normalize_ymd
-from backend.utils.archive_rules import apply_archive_rules
+from backend.utils.archive_rules import apply_archive_rules, inventory_category
 from backend.db import get_session
+from backend.return_credits import bill_credit_return_total, bill_credit_return_totals
 from backend.models import (
-    Item, Category, Bill, BillItem, BillPayment, Return, ExchangeRecord, AuditLog,
+    Item, Category, Bill, BillItem, BillPayment, Return, ReturnItem, ExchangeRecord, AuditLog,
     BillCreate, BillOut, BillItemOut,
     AppUser, Customer, Party, PartyReceipt, ReceiptBillAdjustment, CustomerAdvanceRefund,
     StockMovement,  # ✅ NEW
@@ -146,32 +149,6 @@ def allocate_bill_line_totals(
         running = round2(running + amount)
     out[item_ids[-1]] = round2(max(0.0, safe_target - running))
     return out
-
-
-def bill_credit_return_total(session, bill_id: int) -> float:
-    exchange_return_ids = {
-        int(return_id)
-        for return_id in session.exec(
-            select(ExchangeRecord.return_id).where(ExchangeRecord.source_bill_id == bill_id)
-        ).all()
-        if return_id is not None
-    }
-    total = 0.0
-    for row in session.exec(select(Return).where(Return.source_bill_id == bill_id)).all():
-        if row.id is None:
-            continue
-        if int(row.id) in exchange_return_ids:
-            total += round2(as_f(getattr(row, "credit_amount", 0.0)))
-            continue
-        credit = round2(as_f(getattr(row, "credit_amount", 0.0)))
-        if credit > 0:
-            total += credit
-            continue
-        cash = round2(as_f(getattr(row, "refund_cash", 0.0)))
-        online = round2(as_f(getattr(row, "refund_online", 0.0)))
-        if cash <= 0 and online <= 0:
-            total += as_f(getattr(row, "subtotal_return", 0.0))
-    return round2(total)
 
 
 def bill_original_total(session, bill: Bill) -> float:
@@ -508,9 +485,7 @@ def sync_party_receipt_unallocated(session, receipt_id: int) -> None:
     if not receipt:
         return
     adjusted = active_receipt_adjusted_total(session, int(receipt.id))
-    refunded = round2(sum(as_f(row.amount) for row in session.exec(select(CustomerAdvanceRefund).where(
-        CustomerAdvanceRefund.receipt_id == int(receipt.id), CustomerAdvanceRefund.is_deleted == False,  # noqa: E712
-    )).all()))
+    refunded = refunded_amount(session, receipt.id)
     receipt.unallocated_amount = round2(max(0.0, as_f(receipt.total_amount) - adjusted - refunded))
     session.add(receipt)
 
@@ -528,9 +503,7 @@ def sync_receipt_adjustment_for_payment(session, payment: BillPayment, amount: f
         int(receipt.id),
         exclude_adjustment_id=int(adjustment.id or 0),
     )
-    refunded = round2(sum(as_f(row.amount) for row in session.exec(select(CustomerAdvanceRefund).where(
-        CustomerAdvanceRefund.receipt_id == int(receipt.id), CustomerAdvanceRefund.is_deleted == False,  # noqa: E712
-    )).all()))
+    refunded = refunded_amount(session, receipt.id)
     if proposed > 0 and other_adjusted + refunded + proposed > round2(as_f(receipt.total_amount)) + 0.0001:
         raise HTTPException(status_code=400, detail="Amount exceeds available amount on customer receipt")
     adjustment.adjusted_amount = proposed
@@ -571,8 +544,13 @@ def add_movement(
 
 def bill_item_to_out(session, row: BillItem) -> BillItemOut:
     item = session.get(Item, int(row.item_id or 0)) if row.item_id else None
-    category = session.get(Category, int(item.category_id)) if item and item.category_id else None
+    category_id = item.category_id if item else None
+    if item and category_id is None:
+        category_id = session.exec(select(inventory_category(Item)).where(Item.id == item.id)).one() or None
+    category = session.get(Category, category_id) if category_id else None
     return BillItemOut(
+        stock=int(item.stock or 0) if item else 0,
+        category_id=category_id,
         item_id=row.item_id,
         item_name=row.item_name,
         category_name=(str(category.name) if category and category.name else None),
@@ -641,6 +619,7 @@ def list_bills(
         rows = session.exec(stmt).all()
 
         out: List[BillOut] = []
+        credits = bill_credit_return_totals(session, [b.id for b in rows])
         for b in rows:
             items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
             out.append(BillOut(
@@ -652,6 +631,8 @@ def list_bills(
                 discount_percent=b.discount_percent,
                 subtotal=b.subtotal,
                 total_amount=b.total_amount,
+                original_total_amount=round2(b.total_amount + credits.get(b.id, 0.0)),
+                credit_return_total=credits.get(b.id, 0.0),
                 payment_mode=b.payment_mode,
                 payment_cash=b.payment_cash,
                 payment_online=b.payment_online,
@@ -752,6 +733,7 @@ def list_bills_paged(
             rows = rows[:limit]
 
         out: List[BillOut] = []
+        credits = bill_credit_return_totals(session, [b.id for b in rows])
         for b in rows:
             items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
             out.append(BillOut(
@@ -763,6 +745,8 @@ def list_bills_paged(
                 discount_percent=b.discount_percent,
                 subtotal=b.subtotal,
                 total_amount=b.total_amount,
+                original_total_amount=round2(b.total_amount + credits.get(b.id, 0.0)),
+                credit_return_total=credits.get(b.id, 0.0),
                 payment_mode=b.payment_mode,
                 payment_cash=b.payment_cash,
                 payment_online=b.payment_online,
@@ -900,13 +884,15 @@ def report_item_sales(
 
         except Exception as e:
             # ✅ so Swagger + frontend can show the real reason
-            raise HTTPException(status_code=500, detail=f"item-sales failed: {e}")
+            logging.getLogger(__name__).exception("item-sales failed")
+            raise HTTPException(status_code=500, detail="item-sales failed") from e
 
 
 @router.get("/payments")
 def list_payments(
     from_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     to_date: Optional[str] = Query(None, description="YYYY-MM-DD (inclusive)"),
+    bill_ids: Optional[str] = Query(None, description="Comma-separated bill IDs"),
     limit: int = Query(500, ge=1, le=2000),
     offset: int = Query(0, ge=0),
     deleted_filter: str = Query("active", pattern="^(active|deleted|all)$"),
@@ -926,6 +912,14 @@ def list_payments(
             stmt = stmt.where(BillPayment.received_at >= f"{from_date}T00:00:00")
         if to_date:
             stmt = stmt.where(BillPayment.received_at <= f"{to_date}T23:59:59.999999")
+        if bill_ids:
+            try:
+                requested_bill_ids = sorted({int(value.strip()) for value in bill_ids.split(",") if value.strip()})
+            except ValueError:
+                raise HTTPException(status_code=400, detail="bill_ids must contain only integers")
+            if not requested_bill_ids:
+                return []
+            stmt = stmt.where(BillPayment.bill_id.in_(requested_bill_ids))
 
         stmt = stmt.order_by(BillPayment.id.desc()).offset(offset).limit(limit)
         rows = session.exec(stmt).all()
@@ -951,42 +945,15 @@ def list_payments(
 
 
 @router.get("/{bill_id}", response_model=BillOut)
-def get_bill(bill_id: str):
+def get_bill(bill_id: str, by_id: bool = False):
     with get_session() as session:
         key = str(bill_id or "").strip()
-        b = session.exec(select(Bill).where(func.lower(Bill.bill_number) == key.lower())).first()
+        b = None if by_id else session.exec(select(Bill).where(func.lower(Bill.bill_number) == key.lower())).first()
         if not b and key.isdigit():
             b = session.get(Bill, int(key))
         if not b:
             raise HTTPException(status_code=404, detail="Bill not found")
-        items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
-        return BillOut(
-            id=b.id,
-            bill_number=getattr(b, "bill_number", None) or str(b.id),
-            date_time=b.date_time,
-            customer_id=getattr(b, "customer_id", None),
-            party_id=getattr(b, "party_id", None),
-            discount_percent=b.discount_percent,
-            subtotal=b.subtotal,
-            total_amount=b.total_amount,
-            original_total_amount=bill_original_total(session, b),
-            credit_return_total=bill_credit_return_total(session, int(b.id or 0)),
-            payment_mode=b.payment_mode,
-            payment_cash=b.payment_cash,
-            payment_online=b.payment_online,
-            payment_credit=bill_outstanding_amount(b),
-            notes=b.notes,
-
-            is_credit=b.is_credit,
-            payment_status=b.payment_status,
-            paid_amount=b.paid_amount,
-            writeoff_amount=getattr(b, "writeoff_amount", 0.0),
-            paid_at=b.paid_at,
-            is_deleted=b.is_deleted,
-            deleted_at=b.deleted_at,
-
-            items=[bill_item_to_out(session, i) for i in items]
-        )
+        return bill_to_out(session, b)
 
 
 # -------------------- Create Bill --------------------
@@ -1178,7 +1145,8 @@ def create_bill(payload: BillCreate):
             raise
         except Exception as e:
             session.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to create bill: {e}")
+            logging.getLogger(__name__).exception("Failed to create bill")
+            raise HTTPException(status_code=500, detail="Failed to create bill") from e
 
         items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
         return BillOut(
@@ -1237,8 +1205,10 @@ class BillCustomerMapIn(BaseModel):
 
 
 def bill_to_out(session, b: Bill) -> BillOut:
+    customer = session.get(Customer, b.customer_id) if b.customer_id else None
     items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
     return BillOut(
+        customer_name=customer.name if customer else None,
         id=b.id,
         bill_number=getattr(b, "bill_number", None) or str(b.id),
         date_time=b.date_time,
@@ -1532,6 +1502,27 @@ def update_bill(bill_id: int, payload: BillUpdateIn):
             notes=getattr(payload, "notes", None),
         )
 
+        # Returns own their stock movements and credit receipts independently.
+        # Don't let a later bill edit orphan them or sell fewer units than were returned.
+        linked_returns = session.exec(select(Return).where(Return.source_bill_id == b.id)).all()
+        if linked_returns:
+            if any(bill_ts[:10] > row.date_time[:10] for row in linked_returns):
+                raise HTTPException(status_code=409, detail="Bill date cannot be after its return")
+            if any(row.refund_mode == "customer_credit" for row in linked_returns) and (
+                (b.party_id and linked_party_id != b.party_id) or
+                (not b.party_id and b.customer_id and linked_customer_id != b.customer_id)
+            ):
+                raise HTTPException(status_code=409, detail="Reverse the customer credit before changing the bill customer")
+            returned = {}
+            for line in session.exec(select(ReturnItem).where(
+                ReturnItem.return_id.in_([row.id for row in linked_returns])
+            )):
+                qty, value = returned.get(line.item_id, (0, 0.0))
+                returned[line.item_id] = (qty + line.quantity, round2(value + line.line_total))
+            for iid, (qty, value) in returned.items():
+                if new_qty_by_item.get(iid, 0) < qty or saved_line_totals.get(iid, 0) < value:
+                    raise HTTPException(status_code=409, detail=f"Batch #{iid} already has a return. Undo it before reducing the bill below the returned quantity or value.")
+
         def _bill_item_signature() -> List[tuple[int, int, float]]:
             return sorted(
                 (
@@ -1736,7 +1727,8 @@ def update_bill(bill_id: int, payload: BillUpdateIn):
             raise
         except Exception as e:
             session.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to edit bill: {e}")
+            logging.getLogger(__name__).exception("Failed to edit bill")
+            raise HTTPException(status_code=500, detail="Failed to edit bill") from e
 
         items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
         return bill_to_out(session, b)
@@ -1826,6 +1818,11 @@ def soft_delete_bill(bill_id: int):
 
         if is_deleted_bill(b):
             return {"bill_id": b.id, "is_deleted": True, "deleted_at": b.deleted_at}
+
+        if session.exec(select(ExchangeRecord.id).where(ExchangeRecord.new_bill_id == b.id)).first():
+            raise HTTPException(status_code=409, detail="Undo the exchange from Exchange History before deleting its replacement bill")
+        if session.exec(select(Return.id).where(Return.source_bill_id == b.id)).first():
+            raise HTTPException(status_code=409, detail="Undo linked returns or exchanges before deleting this bill")
 
         bill_items = session.exec(select(BillItem).where(BillItem.bill_id == b.id)).all()
         qty_by_item: Dict[int, int] = {}

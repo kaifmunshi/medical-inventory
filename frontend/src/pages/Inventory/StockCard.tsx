@@ -1,3 +1,7 @@
+import { findExactProduct } from '../../lib/inventoryIdentity'
+import { stockBreakdownForUnits } from './stockBreakdown'
+import type { RequestError } from '../../lib/requestError'
+import { toYMD } from '../../lib/date'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Alert,
@@ -36,7 +40,7 @@ import OpenInNewIcon from '@mui/icons-material/OpenInNew'
 import ReceiptLongIcon from '@mui/icons-material/ReceiptLong'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
 import { getBill, undoLatestBillEdit, type Bill } from '../../services/billing'
 import { listExchangeRecords, undoExchange } from '../../services/returns'
@@ -128,47 +132,6 @@ function movementUnitLabel(row: any, fallbackUnit?: string | null) {
   const direct = row?.stock_unit_label
   const inferred = row?.is_loose_stock ? row?.child_unit_name : row?.parent_unit_name
   return String(direct || inferred || fallbackUnit || 'Unit').trim() || 'Unit'
-}
-
-function stockBreakdownForUnits(batches: any[], fallbackTotal: number) {
-  const visibleBatches = batches.filter((batch) => !batch.is_archived)
-  const activeBatches = visibleBatches.filter((batch) => Number(batch.stock || 0) !== 0)
-  const hasLoose = visibleBatches.some((batch) => Boolean(batch.is_loose_stock || batch.loose_sale_enabled))
-  if (!hasLoose) {
-    const firstBatch = visibleBatches[0]
-    return {
-      hasLoose: false,
-      fallbackTotal,
-      packQty: fallbackTotal,
-      looseQty: 0,
-      packUnit: firstBatch?.stock_unit_label || firstBatch?.parent_unit_name || 'Unit',
-      looseUnit: 'Unit',
-      conversionQty: 0,
-      equivalentQty: fallbackTotal,
-    }
-  }
-
-  const packQty = activeBatches
-    .filter((batch) => !batch.is_loose_stock)
-    .reduce((sum, batch) => sum + Number(batch.stock || 0), 0)
-  const looseQty = activeBatches
-    .filter((batch) => batch.is_loose_stock)
-    .reduce((sum, batch) => sum + Number(batch.stock || 0), 0)
-  const firstPack = visibleBatches.find((batch) => !batch.is_loose_stock)
-  const firstLoose = visibleBatches.find((batch) => batch.is_loose_stock)
-  const packUnit = firstPack?.stock_unit_label || firstPack?.parent_unit_name || 'Pack'
-  const looseUnit = firstLoose?.stock_unit_label || firstLoose?.child_unit_name || firstPack?.child_unit_name || 'Unit'
-  const conversionQty = Number(firstLoose?.conversion_qty || firstPack?.conversion_qty || 0)
-  return {
-    hasLoose: true,
-    fallbackTotal,
-    packQty,
-    looseQty,
-    packUnit,
-    looseUnit,
-    conversionQty,
-    equivalentQty: conversionQty > 0 ? packQty * conversionQty + looseQty : fallbackTotal,
-  }
 }
 
 function movementTone(delta: number) {
@@ -446,19 +409,6 @@ function daysUntilExpiry(expiry?: string | null) {
   return Math.round((exp.getTime() - today.getTime()) / (24 * 60 * 60 * 1000))
 }
 
-function findExactProduct(products: any[], name?: string, brand?: string, categoryId?: number | null) {
-  const nameKey = String(name || '').trim().toLowerCase()
-  const brandKey = String(brand || '').trim().toLowerCase()
-  const hasCategory = categoryId !== undefined
-  const categoryKey = Number(categoryId || 0)
-  const matches = products.filter((product) => (
-    String(product?.name || '').trim().toLowerCase() === nameKey
-    && String(product?.brand || '').trim().toLowerCase() === brandKey
-    && (!hasCategory || Number(product?.category_id || 0) === categoryKey)
-  ))
-  return matches.find((product) => product?.is_active !== false) || matches[0] || null
-}
-
 function inventoryReturnPath(raw?: string | null) {
   const value = String(raw || '').trim()
   return value.startsWith('/inventory') && !value.startsWith('//') ? value : '/inventory'
@@ -506,6 +456,7 @@ export default function StockCardPage() {
   const [searchParams] = useSearchParams()
   const name = (searchParams.get('name') || '').trim()
   const brand = (searchParams.get('brand') || '').trim()
+  const categoryId = searchParams.has('categoryId') ? Number(searchParams.get('categoryId')) : undefined
   const requestedBatchId = Number(searchParams.get('batchId') || 0) || null
   const requestedTab = (searchParams.get('tab') || '').trim()
   const returnTo = inventoryReturnPath(searchParams.get('returnTo'))
@@ -534,7 +485,7 @@ export default function StockCardPage() {
   const [editAdjustDelta, setEditAdjustDelta] = useState('')
   const [editAdjustNote, setEditAdjustNote] = useState('')
   const [adjustSaleRow, setAdjustSaleRow] = useState<any | null>(null)
-  const [adjustSaleDate, setAdjustSaleDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [adjustSaleDate, setAdjustSaleDate] = useState(() => toYMD(new Date()))
   const [adjustSalePrice, setAdjustSalePrice] = useState('0')
   const [adjustSaleCustomer, setAdjustSaleCustomer] = useState<Customer | null>(null)
   const [adjustSaleCustomerQ, setAdjustSaleCustomerQ] = useState('')
@@ -547,7 +498,7 @@ export default function StockCardPage() {
   const [billOpen, setBillOpen] = useState(false)
   const [billLoading, setBillLoading] = useState(false)
   const [billDetail, setBillDetail] = useState<Bill | null>(null)
-  const [billEditOpen, setBillEditOpen] = useState(false)
+  const openBillEditor = useEditBill()
   const [productOpen, setProductOpen] = useState(false)
   const [productId, setProductId] = useState<number | null>(null)
   const [productOrigin, setProductOrigin] = useState<{ id: number | null; name: string; brand: string } | null>(null)
@@ -572,8 +523,10 @@ export default function StockCardPage() {
   })
 
   const groupQ = useQuery({
-    queryKey: ['inventory-group', name, brand],
-    queryFn: () => getItemGroup({ name, brand }),
+    queryKey: ['inventory-group', name, brand, categoryId],
+    queryFn: () => getItemGroup({ name, brand, category_id: categoryId }),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
     enabled: !!name,
   })
 
@@ -602,14 +555,10 @@ export default function StockCardPage() {
     queryFn: () => fetchProducts({ q: name, active_only: true, limit: 2000 }),
     enabled: false,
   })
-  const productMatch = useMemo(() => {
-    const nameKey = name.trim().toLowerCase()
-    const brandKey = brand.trim().toLowerCase()
-    return (productsQ.data || []).find((product) => (
-      String(product.name || '').trim().toLowerCase() === nameKey
-      && String(product.brand || '').trim().toLowerCase() === brandKey
-    )) || null
-  }, [brand, name, productsQ.data])
+  const productMatch = useMemo(
+    () => findExactProduct(productsQ.data || [], name, brand, categoryId),
+    [brand, name, categoryId, productsQ.data],
+  )
   const stockBreakdown = useMemo(
     () => stockBreakdownForUnits(batches, Number(groupQ.data?.total_stock || 0)),
     [batches, groupQ.data?.total_stock],
@@ -632,11 +581,12 @@ export default function StockCardPage() {
   }, [currentBatch, selectedBatchId])
 
   const productSummaryQ = useQuery({
-    queryKey: ['inventory-group-summary', name, brand, 'product', from, to],
+    queryKey: ['inventory-group-summary', name, brand, categoryId, 'product', from, to],
     queryFn: () =>
       getGroupLedgerSummary({
         name,
         brand,
+        category_id: categoryId,
         from_date: from || undefined,
         to_date: to || undefined,
       }),
@@ -644,11 +594,12 @@ export default function StockCardPage() {
   })
 
   const batchSummaryQ = useQuery({
-    queryKey: ['inventory-group-summary', name, brand, currentBatch?.id, from, to],
+    queryKey: ['inventory-group-summary', name, brand, categoryId, currentBatch?.id, from, to],
     queryFn: () =>
       getGroupLedgerSummary({
         name,
         brand,
+        category_id: categoryId,
         item_id: currentBatch?.id,
         from_date: from || undefined,
         to_date: to || undefined,
@@ -657,11 +608,12 @@ export default function StockCardPage() {
   })
 
   const productLedgerQ = useInfiniteQuery({
-    queryKey: ['stock-card-product-ledger', name, brand, from, to, reason],
+    queryKey: ['stock-card-product-ledger', name, brand, categoryId, from, to, reason],
     queryFn: ({ pageParam }) =>
       getGroupLedger({
         name,
         brand,
+        category_id: categoryId,
         from_date: from || undefined,
         to_date: to || undefined,
         reason: reason || undefined,
@@ -674,11 +626,12 @@ export default function StockCardPage() {
   })
 
   const batchLedgerQ = useInfiniteQuery({
-    queryKey: ['stock-card-batch-ledger', name, brand, currentBatch?.id, from, to, reason],
+    queryKey: ['stock-card-batch-ledger', name, brand, categoryId, currentBatch?.id, from, to, reason],
     queryFn: ({ pageParam }) =>
       getGroupLedger({
         name,
         brand,
+        category_id: categoryId,
         item_id: currentBatch?.id || undefined,
         from_date: from || undefined,
         to_date: to || undefined,
@@ -794,6 +747,7 @@ export default function StockCardPage() {
 
   const stockReportLink = buildStockReportLink({
     q: name,
+    categoryId,
     name,
     brand,
     from,
@@ -889,7 +843,7 @@ export default function StockCardPage() {
       notifyProductMasterChanged()
       toast.push('Product master saved', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Product save failed'
       if (String(msg) === 'Product creation cancelled') return
       toast.push(String(msg), 'error')
@@ -922,7 +876,7 @@ export default function StockCardPage() {
       notifyProductMasterChanged()
       toast.push('Product deleted', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Product delete failed'
       toast.push(String(msg), 'error')
     },
@@ -939,7 +893,7 @@ export default function StockCardPage() {
       notifyProductMasterChanged()
       toast.push('Brand added', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.message || 'Failed to add brand'), 'error')
     },
   })
@@ -956,7 +910,7 @@ export default function StockCardPage() {
       notifyProductMasterChanged()
       toast.push('Category added', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.message || 'Failed to add category'), 'error')
     },
   })
@@ -979,7 +933,7 @@ export default function StockCardPage() {
         await fetchProducts({ q: name, active_only: false, limit: 1000 }),
         name,
         brand,
-        (batch as any)?.category_id ?? null,
+        categoryId,
       )
     } catch {
       product = productMatch
@@ -994,7 +948,7 @@ export default function StockCardPage() {
     setProductForm({
       name,
       brand,
-      category_id: product?.category_id || undefined,
+      category_id: product?.category_id || categoryId || undefined,
       default_rack_number: product?.default_rack_number ?? Number(batch?.rack_number || 0),
       printed_price: product?.printed_price ?? Number(batch?.mrp || 0),
       loose_sale_enabled: Boolean(product?.loose_sale_enabled),
@@ -1038,7 +992,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       toast.push(`Removed opening stock ${Number(result?.removed_qty || 0)}`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.message || 'Opening stock could not be removed'), 'error')
     },
   })
@@ -1052,7 +1006,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       toast.push(`Deleted manual adjustment ${formatSigned(Number(result?.reversed_delta || 0))}`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.message || 'Manual stock adjustment could not be deleted'), 'error')
     },
   })
@@ -1071,7 +1025,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] })
       toast.push(`Exchange #${result.exchange_id} deleted; stock, bill, return and settlement effects were reversed`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const message = err?.response?.data?.detail || err?.message || 'Exchange could not be deleted'
       toast.push(String(message), 'error')
     },
@@ -1088,7 +1042,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] })
       toast.push(`Latest quantity edit on bill #${updated.id} was undone`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const message = err?.response?.data?.detail || err?.message || 'Bill edit could not be undone'
       toast.push(String(message), 'error')
     },
@@ -1114,7 +1068,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       toast.push('Manual stock adjustment updated', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const message = err?.response?.data?.detail || err?.message || 'Manual stock adjustment could not be updated'
       toast.push(String(message), 'error')
     },
@@ -1166,7 +1120,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-entries'] })
       toast.push(`Saved as sale bill #${result.bill_id}`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const message = err?.response?.data?.detail || err?.message || 'Adjustment could not be saved as a sale'
       toast.push(String(message), 'error')
     },
@@ -1193,7 +1147,7 @@ export default function StockCardPage() {
       queryClient.invalidateQueries({ queryKey: ['purchases'] })
       toast.push(`Clubbed batch #${result.source_item_id} into #${result.target_item_id}`, 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const detail = err?.response?.data?.detail || err?.message || 'Batch could not be clubbed'
       toast.push(String(detail), 'error')
     },
@@ -1578,7 +1532,7 @@ export default function StockCardPage() {
   if (groupQ.isError || !groupQ.data) {
     return (
       <Alert severity="error">
-        Failed to load the stock card for {name}.
+        Failed to load the stock card for {name}. Open the product from Inventory to select its category.
       </Alert>
     )
   }
@@ -1619,7 +1573,7 @@ export default function StockCardPage() {
                 {groupQ.data.name}
               </Typography>
               <Typography variant="body2" color="text.secondary" sx={{ mt: 0.35 }}>
-                Brand {groupQ.data.brand || '-'} • {groupQ.data.total_batch_count} batches • Racks{' '}
+                Category {groupQ.data.category_name || '-'} • Brand {groupQ.data.brand || '-'} • {groupQ.data.total_batch_count} batches • Racks{' '}
                 {groupQ.data.rack_numbers.length ? groupQ.data.rack_numbers.join(', ') : '0'}
               </Typography>
             </Box>
@@ -2239,7 +2193,7 @@ export default function StockCardPage() {
             color="secondary"
             onClick={() => {
               setAdjustSaleRow(editAdjustRow)
-              setAdjustSaleDate(String(editAdjustRow?.ts || '').slice(0, 10) || new Date().toISOString().slice(0, 10))
+              setAdjustSaleDate(String(editAdjustRow?.ts || '').slice(0, 10) || toYMD(new Date()))
               setAdjustSalePrice(String(editAdjustRow?.mrp ?? currentBatch?.mrp ?? 0))
               setAdjustSaleCustomer(null)
               setAdjustSaleCustomerQ('')
@@ -2353,8 +2307,9 @@ export default function StockCardPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {(billDetail.items || []).map((item: any, index: number) => {
-                    const itemName = item.item_name || item.name || item.item?.name || `#${item.item_id}`
+                  {(billDetail.items || []).map((item, index: number) => {
+                    const legacy: typeof item & { name?: string, item?: { name?: string } } = item
+                    const itemName = item.item_name || legacy.name || legacy.item?.name || `#${item.item_id}`
                     const qty = Number(item.quantity || 0)
                     const mrp = Number(item.mrp || 0)
                     const lineTotal = chargedLine(billDetail, item)
@@ -2402,7 +2357,7 @@ export default function StockCardPage() {
                 </Typography>
               ) : null}
               <Box sx={{ pt: 1 }}>
-                <Button size="small" variant="outlined" startIcon={<EditIcon />} onClick={() => setBillEditOpen(true)}>
+                <Button size="small" variant="outlined" startIcon={<EditIcon />} onClick={() => openBillEditor(billDetail?.id)}>
                   Edit Bill
                 </Button>
               </Box>
@@ -2415,12 +2370,6 @@ export default function StockCardPage() {
       </DialogContent>
     </Dialog>
 
-    <BillEditDialog
-      open={billEditOpen}
-      bill={billDetail}
-      onClose={() => setBillEditOpen(false)}
-      onSaved={refreshLedgerAfterBillChange}
-    />
     </>
   )
 }

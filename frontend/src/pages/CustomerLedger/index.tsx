@@ -1,6 +1,9 @@
+import type { RequestError } from '../../lib/requestError'
+import { toYMD } from '../../lib/date'
 import { Fragment, type ReactNode, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
+  Autocomplete,
   Box,
   Button,
   Chip,
@@ -28,7 +31,8 @@ import KeyboardArrowRightIcon from '@mui/icons-material/KeyboardArrowRight'
 import ArrowBackIcon from '@mui/icons-material/ArrowBack'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { fetchCustomers, updateCustomer } from '../../services/customers'
+import { filterCustomers } from './customerSearch'
+import { updateCustomer } from '../../services/customers'
 import {
   applyPartyReceipt,
   createPartyReceipt,
@@ -37,7 +41,7 @@ import {
   fetchCustomerReturns,
   fetchDebtorLedger,
   fetchOpenBills,
-  fetchParties,
+  fetchLedgerDirectory,
   fetchPartyReceipts,
   fetchReceiptAdjustments,
   recoverPartyReceipt,
@@ -47,7 +51,6 @@ import {
 import { getBill, listPayments, receivePayment, undoBillPayment, type BillPaymentRow } from '../../services/billing'
 import { fetchLoans } from '../../services/loans'
 import type {
-  Customer,
   CustomerReturnLedgerRow,
   DebtorLedgerRow,
   OpenBill,
@@ -56,7 +59,7 @@ import type {
   ReceiptBillAdjustment,
 } from '../../lib/types'
 import { useToast } from '../../components/ui/Toaster'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
 
 function money(n: number | string | undefined | null) {
@@ -325,23 +328,23 @@ type ReceiptHistoryRow = {
   isDeleted?: boolean
   deletedAt?: string | null
   isWriteoff?: boolean
+  salesReturnId?: number | null
   exchangeId?: number | null
 }
 
-export function customerClosingBalance(openingBalance: number, outstandingBills: number, unallocatedAdvance: number, outstandingLoans = 0) {
+export function customerClosingBalance(openingBalance: number, outstandingBills: number, unallocatedAdvance: number) {
   // Applied receipts are already included in each bill's outstanding amount.
   // Subtracting total receipts here would count applied payments twice.
-  return round2(openingBalance + outstandingBills + outstandingLoans - unallocatedAdvance)
+  return round2(openingBalance + outstandingBills - unallocatedAdvance)
 }
 
 export default function CustomerLedgerPage() {
   const navigate = useNavigate()
   const toast = useToast()
   const queryClient = useQueryClient()
-  const today = new Date().toISOString().slice(0, 10)
+  const today = toYMD(new Date())
   const [params, setParams] = useSearchParams()
 
-  const [customerId, setCustomerId] = useState('')
   const [customerEditOpen, setCustomerEditOpen] = useState(false)
   const [customerEditName, setCustomerEditName] = useState('')
   const [customerEditPhone, setCustomerEditPhone] = useState('')
@@ -360,12 +363,12 @@ export default function CustomerLedgerPage() {
   const [billOpen, setBillOpen] = useState(false)
   const [billLoading, setBillLoading] = useState(false)
   const [billDetail, setBillDetail] = useState<any | null>(null)
-  const [billEditOpen, setBillEditOpen] = useState(false)
+  const openBillEditor = useEditBill()
   const [deleteTarget, setDeleteTarget] = useState<ReceiptHistoryRow | null>(null)
   const [editReceiptTarget, setEditReceiptTarget] = useState<ReceiptHistoryRow | null>(null)
   const [recoverReceiptTarget, setRecoverReceiptTarget] = useState<ReceiptHistoryRow | null>(null)
   const [applyTarget, setApplyTarget] = useState<ReceiptHistoryRow | null>(null)
-  const [refundTarget, setRefundTarget] = useState<ReceiptHistoryRow | null>(null)
+  const [refundTarget, setRefundTarget] = useState<(ReceiptHistoryRow & { all?: boolean; customerPartyId: number }) | null>(null)
   const [refundBook, setRefundBook] = useState<'CASH' | 'BANK' | 'SPLIT'>('CASH')
   const [refundCashAmount, setRefundCashAmount] = useState('')
   const [refundAmount, setRefundAmount] = useState('')
@@ -408,47 +411,17 @@ export default function CustomerLedgerPage() {
     receipts: false,
   })
 
-  const customersQ = useQuery<Customer[], Error>({
-    queryKey: ['customer-ledger-customers'],
-    queryFn: () => fetchCustomers(),
-  })
-
-  const partiesQ = useQuery<Party[], Error>({
+  const partiesQ = useQuery({
     queryKey: ['customer-ledger-parties'],
-    queryFn: () => fetchParties({ party_group: 'SUNDRY_DEBTOR', is_active: true }),
+    queryFn: fetchLedgerDirectory,
+    staleTime: 0,
   })
-
-  const selectedCustomer = useMemo(
-    () => {
-      const direct = (customersQ.data || []).find((customer) => String(customer.id) === String(customerId || ''))
-      if (direct) return direct
-      const requestedParty = (partiesQ.data || []).find((party) => String(party.id) === String(params.get('party_id') || ''))
-      if (!requestedParty) return undefined
-      return (customersQ.data || []).find((customer) =>
-        Number(requestedParty.legacy_customer_id || 0) === Number(customer.id) ||
-        String(requestedParty.name || '').trim().toLowerCase() === String(customer.name || '').trim().toLowerCase(),
-      )
-    },
-    [customersQ.data, customerId, params, partiesQ.data],
-  )
-
-  const selectedParty = useMemo(
-    () => {
-      const requestedPartyId = params.get('party_id')
-      const requestedParty = requestedPartyId
-        ? (partiesQ.data || []).find((party) => String(party.id) === requestedPartyId)
-        : undefined
-      if (requestedParty) return requestedParty
-      return (partiesQ.data || []).find((party) => {
-        const selectedCustomerId = Number(selectedCustomer?.id || 0)
-        const selectedCustomerName = String(selectedCustomer?.name || '').trim().toLowerCase()
-        const legacyMatch = Number(party.legacy_customer_id || 0) > 0 && Number(party.legacy_customer_id) === selectedCustomerId
-        const nameMatch = selectedCustomerName && String(party.name || '').trim().toLowerCase() === selectedCustomerName
-        return legacyMatch || Boolean(nameMatch)
-      })
-    },
-    [params, partiesQ.data, selectedCustomer],
-  )
+  const customers = useMemo(() => (partiesQ.data || []).filter(p => p.legacy_customer_id), [partiesQ.data])
+  const selectedParty = params.get('party_id')
+    ? partiesQ.data?.find(p => String(p.id) === params.get('party_id'))
+    : customers.find(p => String(p.legacy_customer_id) === params.get('customer_id'))
+  const selectedCustomer = selectedParty?.legacy_customer_id
+    ? { ...selectedParty, id: selectedParty.legacy_customer_id } : undefined
 
   const updateCustomerM = useMutation({
     mutationFn: () => {
@@ -467,14 +440,13 @@ export default function CustomerLedgerPage() {
     onSuccess: () => {
       toast.push('Customer updated', 'success')
       setCustomerEditOpen(false)
-      queryClient.invalidateQueries({ queryKey: ['customer-ledger-customers'] })
       queryClient.invalidateQueries({ queryKey: ['customer-ledger-parties'] })
       queryClient.invalidateQueries({ queryKey: ['customers'] })
       queryClient.invalidateQueries({ queryKey: ['parties'] })
       queryClient.invalidateQueries({ queryKey: ['debtors'] })
       queryClient.invalidateQueries({ queryKey: ['customer-ledger'] })
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const message = err?.response?.data?.detail || err?.message || 'Failed to update customer'
       toast.push(String(message), 'error')
     },
@@ -489,40 +461,20 @@ export default function CustomerLedgerPage() {
     setCustomerEditOpen(true)
   }
 
-  useEffect(() => {
-    const id = params.get('customer_id')
-    const partyId = params.get('party_id')
-    if (id && customersQ.data) {
-      const match = customersQ.data.find((customer) => String(customer.id) === id)
-      if (match && customerId !== String(match.id)) {
-        setCustomerId(String(match.id))
-      }
-      return
-    }
-    if (partyId && customersQ.data && partiesQ.data) {
-      const party = partiesQ.data.find((row) => String(row.id) === partyId)
-      const customer = party
-        ? customersQ.data.find((row) =>
-            Number(party.legacy_customer_id || 0) === Number(row.id) ||
-            String(party.name || '').trim().toLowerCase() === String(row.name || '').trim().toLowerCase(),
-          )
-        : undefined
-      if (customer && customerId !== String(customer.id)) {
-        setCustomerId(String(customer.id))
-      }
-    }
-  }, [params, customersQ.data, partiesQ.data, customerId])
-
   const ledgerQ = useQuery<DebtorLedgerRow[], Error>({
     queryKey: ['customer-ledger', selectedParty?.id],
     queryFn: () => fetchDebtorLedger(Number(selectedParty?.id)),
     enabled: Boolean(selectedParty?.id),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const openBillsQ = useQuery<OpenBill[], Error>({
     queryKey: ['customer-open-bills', selectedParty?.id],
     queryFn: () => fetchOpenBills(Number(selectedParty?.id)),
     enabled: Boolean(selectedParty?.id),
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const otherReceiptParty = useMemo(
@@ -535,8 +487,13 @@ export default function CustomerLedgerPage() {
     queryFn: () => fetchOpenBills(Number(otherReceiptParty?.id)),
     enabled: receiptOpen && Boolean(otherReceiptParty?.id),
   })
-  const loansQ = useQuery({ queryKey: ['customer-ledger-loans', selectedParty?.id], queryFn: () => fetchLoans({ party_id: Number(selectedParty?.id) }), enabled: Boolean(selectedParty?.id) })
-  const writeoffM = useMutation({ mutationFn: () => receivePayment(Number(writeoffBill?.bill_id), { mode: 'cash', is_writeoff: true, writeoff_amount: Number(writeoffAmount), cash_amount: 0, online_amount: 0, payment_date: today, note: 'Customer bill write-off' }), onSuccess: () => { setWriteoffBill(null); setWriteoffAmount(''); queryClient.invalidateQueries({ queryKey: ['customer-ledger'] }); queryClient.invalidateQueries({ queryKey: ['customer-open-bills'] }); queryClient.invalidateQueries({ queryKey: ['customer-ledger-payments'] }); toast.push('Bill write-off recorded', 'success') }, onError: (err:any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Write-off failed'), 'error') })
+  const loansQ = useQuery({
+    queryKey: ['customer-ledger-loans', selectedParty?.id],
+    queryFn: () => fetchLoans({ party_id: Number(selectedParty?.id), open_only: true }),
+    enabled: receiptOpen && Boolean(selectedParty?.id),
+    staleTime: 0,
+  })
+  const writeoffM = useMutation({ mutationFn: () => receivePayment(Number(writeoffBill?.bill_id), { mode: 'cash', is_writeoff: true, writeoff_amount: Number(writeoffAmount), cash_amount: 0, online_amount: 0, payment_date: today, note: 'Customer bill write-off' }), onSuccess: () => { setWriteoffBill(null); setWriteoffAmount(''); queryClient.invalidateQueries({ queryKey: ['customer-ledger'] }); queryClient.invalidateQueries({ queryKey: ['customer-open-bills'] }); queryClient.invalidateQueries({ queryKey: ['customer-ledger-payments'] }); toast.push('Bill write-off recorded', 'success') }, onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Write-off failed'), 'error') })
 
   const returnsQ = useQuery<CustomerReturnLedgerRow[], Error>({
     queryKey: ['customer-returns', selectedParty?.id],
@@ -546,6 +503,8 @@ export default function CustomerLedgerPage() {
 
   const receiptsQ = useQuery<PartyReceipt[], Error>({
     queryKey: ['customer-receipts', selectedParty?.id],
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: () => fetchPartyReceipts(Number(selectedParty?.id), { deleted_filter: 'all' }),
     enabled: Boolean(selectedParty?.id),
   })
@@ -557,20 +516,22 @@ export default function CustomerLedgerPage() {
   })
 
   const allPaymentsQ = useQuery<BillPaymentRow[], Error>({
-    queryKey: ['customer-ledger-bill-payments', selectedParty?.id],
+    queryKey: ['customer-ledger-bill-payments', selectedParty?.id, ledgerQ.data?.map((row) => row.bill_id)],
     queryFn: async () => {
       const out: BillPaymentRow[] = []
+      const billIds = (ledgerQ.data || []).map((row) => Number(row.bill_id)).filter((id) => id > 0)
+      if (billIds.length === 0) return out
       let offset = 0
       const limit = 500
       while (true) {
-        const rows = await listPayments({ limit, offset })
+        const rows = await listPayments({ bill_ids: billIds, limit, offset })
         out.push(...(rows || []))
         if (!rows || rows.length < limit) break
         offset += limit
       }
       return out
     },
-    enabled: Boolean(selectedParty?.id),
+    enabled: Boolean(selectedParty?.id) && ledgerQ.isSuccess,
   })
 
   const receiptM = useMutation({
@@ -591,7 +552,7 @@ export default function CustomerLedgerPage() {
       }
     }) => createPartyReceipt(partyId, payload),
     onSuccess: () => {
-      toast.push('Receipt recorded', 'success')
+      toast.push(loanAdjustmentTotal === receiptTotal ? 'Loan repayment recorded' : 'Receipt recorded', 'success')
       refreshLedgerQueries()
       setReceiptOpen(false)
       setMode('cash')
@@ -604,7 +565,7 @@ export default function CustomerLedgerPage() {
       setLoanAdjustmentDrafts({})
       setOtherReceiptPartyId('')
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to record receipt'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to record receipt'), 'error'),
   })
 
   const deleteReceiptM = useMutation({
@@ -621,9 +582,9 @@ export default function CustomerLedgerPage() {
       return undoBillPayment(Number(row.billId), Number(row.receiptId))
     },
     onSuccess: async (_data, row) => {
-      toast.push(row.sourceType === 'party_receipt' ? 'Receipt deleted' : row.sourceType === 'advance_refund' ? 'Advance return reversed' : 'Bill payment deleted', 'success')
       setDeleteTarget(null)
-      refreshLedgerQueries()
+      await refreshLedgerQueries()
+      toast.push(row.sourceType === 'party_receipt' ? 'Receipt deleted' : row.sourceType === 'advance_refund' ? 'Advance return reversed' : 'Bill payment deleted', 'success')
       if (billDetail?.id) {
         try {
           setBillDetail(await getBill(Number(billDetail.id)))
@@ -632,7 +593,7 @@ export default function CustomerLedgerPage() {
         }
       }
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to delete receipt'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to delete receipt'), 'error'),
   })
 
   const applyReceiptM = useMutation({
@@ -657,7 +618,7 @@ export default function CustomerLedgerPage() {
       setApplyDrafts({})
       refreshLedgerQueries()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to apply advance'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to apply advance'), 'error'),
   })
 
   const editReceiptM = useMutation({
@@ -682,7 +643,7 @@ export default function CustomerLedgerPage() {
       setEditReceiptTarget(null)
       refreshLedgerQueries()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update receipt'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update receipt'), 'error'),
   })
 
   const recoverReceiptM = useMutation({
@@ -692,22 +653,30 @@ export default function CustomerLedgerPage() {
       setRecoverReceiptTarget(null)
       refreshLedgerQueries()
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to recover receipt'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to recover receipt'), 'error'),
   })
 
   const refundAdvanceM = useMutation({
     mutationFn: () => {
-      if (!selectedParty?.id || !refundTarget) throw new Error('Customer advance missing')
+      if (!selectedParty?.id || !refundTarget || refundTarget.customerPartyId !== Number(selectedParty.id)) throw new Error('Customer advance missing')
       const amount = Number(refundAmount)
       const cashAmount = refundBook === 'CASH' ? amount : refundBook === 'SPLIT' ? Number(refundCashAmount || 0) : 0
       const bankAmount = refundBook === 'BANK' ? amount : refundBook === 'SPLIT' ? round2(amount - cashAmount) : 0
-      return refundPartyAdvance(Number(selectedParty.id), Number(refundTarget.receiptId), {
+      return refundPartyAdvance(Number(selectedParty.id), refundTarget.all ? 'all' : Number(refundTarget.receiptId), {
         book: refundBook, amount, cash_amount: cashAmount, bank_amount: bankAmount, refund_date: refundDate,
         bank_mode: refundBook !== 'CASH' ? refundBankMode : undefined, note: refundNote || undefined,
       })
     },
-    onSuccess: () => { toast.push('Customer advance returned', 'success'); setRefundTarget(null); refreshLedgerQueries() },
-    onError: (err:any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to return advance'), 'error'),
+    onSuccess: async () => {
+      setRefundTarget(null)
+      await refreshLedgerQueries()
+      toast.push('Customer advance returned', 'success')
+    },
+    onError: (err: RequestError) => {
+      refreshLedgerQueries()
+      if (refundTarget?.all) setRefundTarget(null)
+      toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to return advance'), 'error')
+    },
   })
 
   const ledgerRows = ledgerQ.data || []
@@ -728,7 +697,6 @@ export default function CustomerLedgerPage() {
   const receipts = receiptsQ.data || []
   const adjustments = receiptAdjustmentsQ.data || []
   const totalOutstanding = ledgerRows.reduce((sum, row) => sum + Number(row.outstanding_amount || 0), 0)
-  const totalLoanOutstanding = (loansQ.data || []).reduce((sum, loan) => sum + Number(loan.outstanding_amount || 0), 0)
   const totalReturnCredit = returnRows.reduce((sum, row) => sum + Number(row.credit_amount || 0), 0)
   const totalReturnRefund = returnRows.reduce((sum, row) => sum + Number(row.refund_cash || 0) + Number(row.refund_online || 0), 0)
   const totalExchangePaid = exchangeRows.reduce((sum, row) => sum + Number(row.exchange_payment_cash || 0) + Number(row.exchange_payment_online || 0), 0)
@@ -802,7 +770,8 @@ export default function CustomerLedgerPage() {
         receiptId: receipt.id,
         sourceType: 'party_receipt' as const,
         when: receipt.received_at,
-        source: receipt.exchange_id ? `Exchange credit #${receipt.exchange_id}` : 'Customer receipt',
+        salesReturnId: receipt.sales_return_id ?? null,
+        source: receipt.sales_return_id ? `Sales return credit #${receipt.sales_return_id}` : receipt.exchange_id ? `Exchange credit #${receipt.exchange_id}` : 'Customer receipt',
         mode: receipt.mode,
         cash: Number(receipt.cash_amount || 0),
         online: Number(receipt.online_amount || 0),
@@ -862,7 +831,7 @@ export default function CustomerLedgerPage() {
       total: -Number(refund.amount || 0),
       adjusted: 0,
       onAccount: 0,
-      allocation: `Returned from receipt #${receipt.id} via ${refund.book === 'SPLIT' ? `Cashbook + Bankbook${refund.bank_mode ? ` (${refund.bank_mode})` : ''}` : refund.book === 'BANK' ? `Bankbook${refund.bank_mode ? ` (${refund.bank_mode})` : ''}` : 'Cashbook'}`,
+      allocation: `Returned from ${(refund.receipt_ids?.length || 0) > 1 ? 'receipts' : 'receipt'} #${refund.receipt_ids?.join(', #') || receipt.id} via ${refund.book === 'SPLIT' ? `Cashbook + Bankbook${refund.bank_mode ? ` (${refund.bank_mode})` : ''}` : refund.book === 'BANK' ? `Bankbook${refund.bank_mode ? ` (${refund.bank_mode})` : ''}` : 'Cashbook'}`,
       note: refund.note || '',
       isDeleted: Boolean(refund.is_deleted),
       deletedAt: refund.deleted_at || null,
@@ -891,18 +860,22 @@ export default function CustomerLedgerPage() {
   const exchangeCreditAvailable = activeReceiptHistory.filter((row) => row.mode === 'credit').reduce((sum, row) => sum + Number(row.onAccount || 0), 0)
   const receiptHistoryOnAccountTotal = activeReceiptHistory.reduce((sum, row) => sum + Number(row.onAccount || 0), 0)
   const openingBalance = signedPartyOpening(selectedParty)
-  const closingBalance = customerClosingBalance(openingBalance, totalOutstanding, receiptHistoryOnAccountTotal, totalLoanOutstanding)
+  const closingBalance = customerClosingBalance(openingBalance, totalOutstanding, receiptHistoryOnAccountTotal)
+  const balanceSources = [ledgerQ, openBillsQ, receiptsQ]
+  const balanceError = balanceSources.some(query => query.isError)
+  const balanceIsLoading = balanceError || balanceSources.some(query => query.isPending || query.isFetching)
+  const balanceStatus = balanceError ? 'Unavailable' : 'Loading…'
   const actualRefundableAdvance = round2(Math.max(0, -closingBalance))
   const refundableForReceipt = (row: ReceiptHistoryRow | null | undefined) => round2(
     row?.mode === 'credit'
       ? Number(row?.onAccount || 0)
       : Math.min(Number(row?.onAccount || 0), actualRefundableAdvance),
   )
-  const refundAvailable = refundableForReceipt(refundTarget)
-  function openAdvanceReturn(row: ReceiptHistoryRow) {
-    const available = refundableForReceipt(row)
+
+  function openAdvanceReturn(row: ReceiptHistoryRow, all = false) {
+    const available = all ? fullAdvance : refundableForReceipt(row)
     if (available <= 0) return
-    setRefundTarget(row)
+    setRefundTarget({ ...row, all, customerPartyId: Number(selectedParty?.id) })
     setRefundAmount(String(available))
     setRefundDate(today)
     setRefundBook('CASH')
@@ -914,6 +887,9 @@ export default function CustomerLedgerPage() {
   )
   const availableCustomerCredits = availableAdvanceReceipts.filter((row) => row.mode === 'credit')
   const availableCashAdvances = availableAdvanceReceipts.filter((row) => row.mode !== 'credit')
+  const unusedAdvance = round2(availableCashAdvances.reduce((sum, row) => sum + Number(row.onAccount), 0))
+  const fullAdvance = round2(Math.min(actualRefundableAdvance, unusedAdvance))
+  const refundAvailable = refundTarget?.all ? fullAdvance : refundableForReceipt(refundTarget)
   const pickerBalances = advancePickerKind === 'credit' ? availableCustomerCredits : availableCashAdvances
 
   function billSortValue(row: DebtorLedgerRow | OpenBill, key: BillSortKey): string | number {
@@ -1112,7 +1088,7 @@ export default function CustomerLedgerPage() {
     const usedElsewhere = Object.entries(adjustmentDrafts).reduce((sum, [id, value]) => {
       return Number(id) === billId ? sum : sum + Number(value || 0)
     }, 0)
-    const remaining = Math.max(0, receiptTotal - usedElsewhere)
+    const remaining = Math.max(0, receiptTotal - loanAdjustmentTotal - usedElsewhere)
     if (remaining <= 0) return
     setDraft(billId, money(Math.min(Number(bill.outstanding_amount || 0), remaining)))
   }
@@ -1128,7 +1104,7 @@ export default function CustomerLedgerPage() {
   }
 
   function fillAdjustmentsFromReceipt() {
-    let remaining = receiptTotal
+    let remaining = receiptTotal - loanAdjustmentTotal
     const next: Record<number, string> = {}
     for (const bill of receiptEntryBills) {
       const amount = Math.min(Number(bill.outstanding_amount || 0), Math.max(0, remaining))
@@ -1136,13 +1112,6 @@ export default function CustomerLedgerPage() {
       remaining = Math.max(0, remaining - amount)
     }
     setAdjustmentDrafts(next)
-    const nextLoans: Record<string, string> = {}
-    for (const loan of openLoans) {
-      const amount = Math.min(Number(loan.outstanding_amount || 0), Math.max(0, remaining))
-      nextLoans[`${loan.loan_book}:${loan.loan_entry_id}`] = amount > 0 ? money(amount) : '0'
-      remaining = Math.max(0, remaining - amount)
-    }
-    setLoanAdjustmentDrafts(nextLoans)
   }
 
   function clearReceiptAdjustments() {
@@ -1244,32 +1213,38 @@ export default function CustomerLedgerPage() {
   }
 
   function refreshLedgerQueries() {
-    queryClient.invalidateQueries({ queryKey: ['customer-ledger'] })
-    queryClient.invalidateQueries({ queryKey: ['customer-open-bills'] })
-    queryClient.invalidateQueries({ queryKey: ['customer-returns'] })
-    queryClient.invalidateQueries({ queryKey: ['customer-receipts'] })
-    queryClient.invalidateQueries({ queryKey: ['customer-receipt-adjustments'] })
-    queryClient.invalidateQueries({ queryKey: ['customer-ledger-bill-payments'] })
-    queryClient.invalidateQueries({ queryKey: ['customer-ledger-loans'] })
-    queryClient.invalidateQueries({ queryKey: ['bill-payments-panel'] })
-    queryClient.invalidateQueries({ queryKey: ['credit-bills'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-day'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-all-entries'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-daily-summary'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-payments-day'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-all-payments'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-receipts-day'] })
-    queryClient.invalidateQueries({ queryKey: ['cashbook-all-receipts'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-day'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-all-entries'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-daily-summary'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-payments-day'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-all-payments'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-receipts-day'] })
-    queryClient.invalidateQueries({ queryKey: ['bankbook-all-receipts'] })
-    queryClient.invalidateQueries({ queryKey: ['dash-cashbook'] })
-    queryClient.invalidateQueries({ queryKey: ['dash-cashbook-history'] })
-    queryClient.invalidateQueries({ queryKey: ['dash-cashbook-history-summary'] })
+    return Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['customers'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['accounting-vouchers'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-ledger'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-open-bills'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-returns'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-receipts'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-receipt-adjustments'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-ledger-bill-payments'] }),
+      queryClient.invalidateQueries({ queryKey: ['loans'] }),
+      queryClient.invalidateQueries({ queryKey: ['customer-ledger-loans'] }),
+      queryClient.invalidateQueries({ queryKey: ['bill-payments-panel'] }),
+      queryClient.invalidateQueries({ queryKey: ['credit-bills'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-day'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-all-entries'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-daily-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-payments-day'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-all-payments'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-receipts-day'] }),
+      queryClient.invalidateQueries({ queryKey: ['cashbook-all-receipts'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-day'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-all-entries'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-daily-summary'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-payments-day'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-all-payments'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-receipts-day'] }),
+      queryClient.invalidateQueries({ queryKey: ['bankbook-all-receipts'] }),
+      queryClient.invalidateQueries({ queryKey: ['dash-cashbook'] }),
+      queryClient.invalidateQueries({ queryKey: ['dash-cashbook-history'] }),
+      queryClient.invalidateQueries({ queryKey: ['dash-cashbook-history-summary'] }),
+    ])
   }
 
   function renderBillRefs(text: string) {
@@ -1299,6 +1274,12 @@ export default function CustomerLedgerPage() {
     }
     if (receiptTotal <= 0) {
       toast.push('Receipt amount must be greater than 0', 'warning')
+      return
+    }
+    if (loanAdjustmentTotal > 0 && (loansQ.isError || loansQ.isFetching || Object.entries(loanAdjustmentDrafts).some(
+      ([key, amount]) => Number(amount) > 0 && !openLoans.some(loan => key === `${loan.loan_book}:${loan.loan_entry_id}` && Number(amount) <= loan.outstanding_amount),
+    ))) {
+      toast.push('Check the latest pending loans and re-enter the repayment', 'warning')
       return
     }
     if (totalAppliedNow > receiptTotal + 0.0001) {
@@ -1426,6 +1407,11 @@ export default function CustomerLedgerPage() {
               </Button>
             </span>
           </Tooltip>
+          <Button variant="outlined" color="warning"
+            disabled={!selectedParty || balanceIsLoading || !(fullAdvance > 0) || refundAdvanceM.isPending}
+            onClick={() => openAdvanceReturn(availableCashAdvances[0], true)}>
+            Return All Advance{!balanceIsLoading && fullAdvance > 0 ? ` · Rs ${money(fullAdvance)}` : ''}
+          </Button>
           <Tooltip title={availableCashAdvances.length > 0 ? 'Apply an available customer advance to open bills' : 'No available advance for this customer'} arrow>
             <span>
               <Button
@@ -1441,13 +1427,18 @@ export default function CustomerLedgerPage() {
       </Stack>
 
       <Paper sx={{ p: 2 }}>
-        <TextField
-          select
-          label="Customer"
-          value={customerId}
-          onChange={(e) => {
-            const nextId = String(e.target.value || '')
-            setCustomerId(nextId)
+        <Autocomplete
+          options={customers}
+          value={selectedParty?.legacy_customer_id ? selectedParty : null}
+          loading={partiesQ.isFetching}
+          filterOptions={filterCustomers}
+          getOptionKey={party => party.id}
+          getOptionLabel={party => [party.name, party.phone].filter(Boolean).join(' • ')}
+          isOptionEqualToValue={(a, b) => a.id === b.id}
+          autoHighlight
+          noOptionsText="No matching customer"
+          onChange={(_, customer) => {
+            const nextId = String(customer?.legacy_customer_id || '')
             const newParams = new URLSearchParams(params)
             if (nextId) newParams.set('customer_id', nextId)
             else newParams.delete('customer_id')
@@ -1457,14 +1448,9 @@ export default function CustomerLedgerPage() {
             newParams.delete('receipt_id')
             setParams(newParams, { replace: true })
           }}
-          fullWidth
-        >
-          {(customersQ.data || []).map((customer) => (
-            <MenuItem key={customer.id} value={String(customer.id)}>
-              {[customer.name, customer.phone].filter(Boolean).join(' • ')}
-            </MenuItem>
-          ))}
-        </TextField>
+          renderInput={input => <TextField {...input} label="Customer" placeholder="Search by name or phone"
+            error={partiesQ.isError} helperText={partiesQ.isError ? 'Could not load customers. Refresh to retry.' : undefined} />}
+        />
       </Paper>
 
       {selectedCustomer && (
@@ -1508,12 +1494,23 @@ export default function CustomerLedgerPage() {
                     CL Balance
                   </Typography>
                   <Typography fontWeight={900} fontSize={20} color={`${balanceChipColor(closingBalance)}.main`}>
-                    {signedBalanceLabel(closingBalance)}
+                    {balanceIsLoading ? balanceStatus : signedBalanceLabel(closingBalance)}
                   </Typography>
                 </Box>
               </Box>
             </Stack>
 
+            {balanceError ? (
+              <Alert severity="error" action={<Button onClick={() => void refreshLedgerQueries()}>Retry</Button>}>
+                Could not verify the customer balance.
+              </Alert>
+            ) : !balanceIsLoading && (
+              <Typography variant="body2" sx={{ px: 2, py: 1 }}>
+                Opening {signedBalanceLabel(openingBalance)} + bills Rs {money(totalOutstanding)}
+                {' − unused advance Rs '}{money(unusedAdvance)} − customer credit Rs {money(exchangeCreditAvailable)}
+                {' = '}{signedBalanceLabel(closingBalance)} · Refundable advance Rs {money(fullAdvance)}
+              </Typography>
+            )}
             <Box
               sx={{
                 display: 'grid',
@@ -1528,12 +1525,11 @@ export default function CustomerLedgerPage() {
               }}
             >
               {[
-                { label: 'Outstanding', value: `Rs ${money(totalOutstanding)}`, color: totalOutstanding > 0 ? 'error.main' : 'success.main' },
-                { label: 'Advance', value: `Rs ${money(actualRefundableAdvance)}`, color: actualRefundableAdvance > 0 ? 'info.main' : 'text.primary' },
+                { label: 'Outstanding', value: balanceIsLoading ? balanceStatus : `Rs ${money(totalOutstanding)}`, color: totalOutstanding > 0 ? 'error.main' : 'success.main' },
+                { label: 'Unused Advance', value: balanceIsLoading ? balanceStatus : `Rs ${money(unusedAdvance)}`, color: unusedAdvance > 0 ? 'info.main' : 'text.primary' },
                 { label: 'Receipts', value: `Rs ${money(receiptHistoryTotal)}`, color: 'success.main' },
                 { label: 'Returns', value: `Rs ${money(totalReturnCredit + totalReturnRefund)}`, color: 'warning.main' },
-                { label: 'Open Bills', value: String(openBills.length), color: 'primary.main' },
-                { label: 'Loan Due', value: `Rs ${money(totalLoanOutstanding)}`, color: totalLoanOutstanding > 0 ? 'error.main' : 'success.main' },
+                { label: 'Open Bills', value: balanceIsLoading ? balanceStatus : String(openBills.length), color: 'primary.main' },
               ].map((item) => (
                 <Box key={item.label}>
                   <Typography variant="caption" color="text.secondary" fontWeight={800}>
@@ -1548,11 +1544,6 @@ export default function CustomerLedgerPage() {
           </Stack>
         </Paper>
       )}
-
-      {selectedParty && (loansQ.data || []).length > 0 ? <Paper sx={{p:2}}><Stack spacing={1}>
-        <Typography variant="h6" fontWeight={800}>Loan Account</Typography>
-        {(loansQ.data || []).map(loan=><Box key={`${loan.loan_book}-${loan.loan_entry_id}`} sx={{display:'grid',gridTemplateColumns:{xs:'1fr 1fr',md:'1.5fr repeat(3,1fr)'},gap:1,p:1,border:'1px solid',borderColor:'divider',borderRadius:1}}><Box><Typography fontWeight={800}>{loan.loan_book==='OPENING'?'Opening':loan.loan_book==='BANK'?'Bank':'Cash'} Loan #{loan.loan_entry_id}</Typography><Typography variant="caption" color="text.secondary">{loan.loan_date.slice(0,10)}{loan.note?` · ${loan.note}`:''}</Typography></Box><Typography>Principal<br/><b>Rs {money(loan.principal_amount)}</b></Typography><Typography>Adjusted<br/><b>Rs {money(loan.adjusted_amount)}</b></Typography><Typography color={loan.outstanding_amount?'error.main':'success.main'}>Outstanding<br/><b>Rs {money(loan.outstanding_amount)}</b></Typography></Box>)}
-      </Stack></Paper> : null}
 
       <CollapsibleLedgerSection
         title="Open Bills"
@@ -1995,7 +1986,7 @@ export default function CustomerLedgerPage() {
             {activeAdvanceReturns.length ? <Chip size="small" color="warning" variant="outlined" label={`${activeAdvanceReturns.length} returns · Rs ${money(-activeAdvanceReturns.reduce((sum,row)=>sum+row.total,0))}`} sx={{ fontWeight: 800 }} /> : null}
             <Chip size="small" color="success" variant="outlined" label={`Receipts Rs ${money(receiptHistoryTotal)}`} sx={{ fontWeight: 800 }} />
             {exchangeCreditAvailable > 0 ? <Chip size="small" color="warning" label={`Customer credit Rs ${money(exchangeCreditAvailable)}`} sx={{ fontWeight: 800 }} /> : null}
-            <Chip size="small" color="info" variant="outlined" label={`Advance Rs ${money(actualRefundableAdvance)}`} sx={{ fontWeight: 800 }} />
+            <Chip size="small" color="info" variant="outlined" label={balanceIsLoading ? balanceStatus : `Unused advance Rs ${money(unusedAdvance)}`} sx={{ fontWeight: 800 }} />
           </>
         }
       >
@@ -2042,8 +2033,8 @@ export default function CustomerLedgerPage() {
                       </td>
                       <td className="receipt-col">
                         <Stack direction="row" gap={0.75} alignItems="center" flexWrap="wrap" useFlexGap>
-                          <Typography variant="body2" fontWeight={700} lineHeight={1.2}>{receipt.source} #{receipt.receiptId}</Typography>
-                          {receipt.isDeleted ? <Chip size="small" color="error" variant="outlined" label="Deleted" /> : null}
+                          <Typography variant="body2" fontWeight={700} lineHeight={1.2}>{receipt.source} #{receipt.refundId ?? receipt.receiptId}</Typography>
+                          {receipt.isDeleted ? <Chip size="small" color="error" variant="outlined" label={receipt.sourceType === 'advance_refund' ? 'Reversed' : 'Deleted'} /> : null}
                         </Stack>
                       </td>
                       <td className="date-col">
@@ -2068,7 +2059,7 @@ export default function CustomerLedgerPage() {
                       <td className="action-col">
                         <Stack direction="row" gap={0.75} justifyContent="flex-end" alignItems="center">
                           {receipt.sourceType === 'party_receipt' && !receipt.isDeleted && refundableForReceipt(receipt) > 0 ? (
-                            <Button size="small" variant="contained" color="warning" onClick={() => openAdvanceReturn(receipt)} disabled={refundAdvanceM.isPending} sx={{ whiteSpace: 'nowrap' }}>
+                            <Button size="small" variant="contained" color="warning" onClick={() => openAdvanceReturn(receipt)} disabled={balanceIsLoading || refundAdvanceM.isPending} sx={{ whiteSpace: 'nowrap' }}>
                               {receipt.mode === 'credit' ? 'Refund Credit' : `Return Rs ${money(refundableForReceipt(receipt))}`}
                             </Button>
                           ) : null}
@@ -2118,26 +2109,27 @@ export default function CustomerLedgerPage() {
             </tbody>
           </table>
           <Menu anchorEl={receiptActionsAnchor} open={Boolean(receiptActionsAnchor)} onClose={()=>{setReceiptActionsAnchor(null);setReceiptActionsRow(null)}}>
-            <MenuItem disabled={!receiptActionsRow || receiptActionsRow.sourceType!=='party_receipt' || receiptActionsRow.isDeleted || receiptActionsRow.hasCrossCustomerAllocation || Boolean(receiptActionsRow.exchangeId)} onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)openEditReceipt(row)}}>Edit Receipt</MenuItem>
+            <MenuItem disabled={!receiptActionsRow || receiptActionsRow.sourceType!=='party_receipt' || receiptActionsRow.isDeleted || receiptActionsRow.hasCrossCustomerAllocation || Boolean(receiptActionsRow.exchangeId || receiptActionsRow.salesReturnId)} onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)openEditReceipt(row)}}>Edit Receipt</MenuItem>
             <MenuItem disabled={!receiptActionsRow || receiptActionsRow.isDeleted || Number(receiptActionsRow.onAccount||0)<=0} onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)openApplyAdvance(row)}}>{receiptActionsRow?.mode === 'credit' ? 'Apply Credit to Bill' : 'Adjust Advance'}</MenuItem>
             <MenuItem disabled={!receiptActionsRow || receiptActionsRow.sourceType!=='party_receipt' || receiptActionsRow.isDeleted || refundableForReceipt(receiptActionsRow)<=0} onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)openAdvanceReturn(row)}}>{receiptActionsRow?.mode === 'credit' ? 'Refund Credit' : 'Return Advance'}</MenuItem>
-            {receiptActionsRow?.isDeleted && receiptActionsRow.sourceType === 'party_receipt' && !receiptActionsRow.exchangeId ? <MenuItem onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)setRecoverReceiptTarget(row)}}>Recover Receipt</MenuItem> : !receiptActionsRow?.isDeleted && !receiptActionsRow?.exchangeId ? <MenuItem sx={{color:'error.main'}} onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)setDeleteTarget(row)}}>{receiptActionsRow?.sourceType === 'advance_refund' ? 'Reverse Advance Return' : 'Delete'}</MenuItem> : null}
+            {receiptActionsRow?.isDeleted && receiptActionsRow.sourceType === 'party_receipt' && !receiptActionsRow.exchangeId && !receiptActionsRow.salesReturnId ? <MenuItem onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)setRecoverReceiptTarget(row)}}>Recover Receipt</MenuItem> : !receiptActionsRow?.isDeleted && !receiptActionsRow?.exchangeId && !receiptActionsRow?.salesReturnId ? <MenuItem sx={{color:'error.main'}} onClick={()=>{const row=receiptActionsRow;setReceiptActionsAnchor(null);setReceiptActionsRow(null);if(row)setDeleteTarget(row)}}>{receiptActionsRow?.sourceType === 'advance_refund' ? 'Reverse Advance Return' : 'Delete'}</MenuItem> : null}
           </Menu>
         </Box>
       </CollapsibleLedgerSection>
 
       <Dialog open={Boolean(refundTarget)} onClose={()=>!refundAdvanceM.isPending&&setRefundTarget(null)} fullWidth maxWidth="sm">
-        <DialogTitle>{refundTarget?.mode === 'credit' ? 'Refund Customer Credit' : 'Return Customer Advance'}</DialogTitle>
+        <DialogTitle>{refundTarget?.all ? `Return All Advance · ${selectedParty?.name}` : refundTarget?.mode === 'credit' ? 'Refund Customer Credit' : 'Return Customer Advance'}</DialogTitle>
         <DialogContent dividers><Stack gap={2} sx={{pt:1}}>
           <Alert severity="info">Available {refundTarget?.mode === 'credit' ? 'customer credit' : 'refundable advance'}: Rs {money(refundAvailable)}. This accounts for the opening balance and outstanding bills.</Alert>
           <TextField select label="Pay from" value={refundBook} onChange={e=>{setRefundBook(e.target.value as 'CASH'|'BANK'|'SPLIT');setRefundCashAmount('')}}><MenuItem value="CASH">Cashbook</MenuItem><MenuItem value="BANK">Bankbook</MenuItem><MenuItem value="SPLIT">Split: Cashbook + Bankbook</MenuItem></TextField>
           {refundBook==='SPLIT'?<Stack direction={{xs:'column',sm:'row'}} gap={2}><TextField fullWidth label="Cash amount" type="number" value={refundCashAmount} onChange={e=>setRefundCashAmount(normalizeAmountInput(e.target.value))} inputProps={{min:0.01,max:Math.max(0,Number(refundAmount||0)-0.01),step:'0.01'}}/><TextField fullWidth label="Bank amount" value={money(Math.max(0,Number(refundAmount||0)-Number(refundCashAmount||0)))} InputProps={{readOnly:true}}/></Stack>:null}
           {refundBook!=='CASH'?<TextField select label="Bank mode" value={refundBankMode} onChange={e=>setRefundBankMode(e.target.value as any)}>{['UPI','NEFT','RTGS','IMPS'].map(v=><MenuItem key={v} value={v}>{v}</MenuItem>)}</TextField>:null}
-          <TextField label="Amount" type="number" value={refundAmount} onChange={e=>setRefundAmount(normalizeAmountInput(e.target.value))} inputProps={{min:0.01,max:refundAvailable,step:'0.01'}} />
+          {refundTarget?.all && <Typography>One payout, applied to the oldest available advances first. Customer credits stay separate.</Typography>}
+          <TextField label="Amount" type="number" InputProps={{readOnly: refundTarget?.all}} value={refundAmount} onChange={e=>setRefundAmount(normalizeAmountInput(e.target.value))} inputProps={{min:0.01,max:refundAvailable,step:'0.01'}} />
           <TextField label="Return date" type="date" value={refundDate} onChange={e=>setRefundDate(e.target.value)} InputLabelProps={{shrink:true}} />
           <TextField label="Note" value={refundNote} onChange={e=>setRefundNote(e.target.value)} multiline minRows={2} />
         </Stack></DialogContent>
-        <DialogActions><Button onClick={()=>setRefundTarget(null)} disabled={refundAdvanceM.isPending}>Cancel</Button><Button variant="contained" color="warning" disabled={refundAdvanceM.isPending||Number(refundAmount)<=0||Number(refundAmount)>refundAvailable||(refundBook==='SPLIT'&&(Number(refundCashAmount||0)<=0||Number(refundCashAmount||0)>=Number(refundAmount||0)))} onClick={()=>refundAdvanceM.mutate()}>{refundAdvanceM.isPending?'Saving…':refundTarget?.mode === 'credit' ? 'Refund Credit' : 'Return Advance'}</Button></DialogActions>
+        <DialogActions><Button onClick={()=>setRefundTarget(null)} disabled={refundAdvanceM.isPending}>Cancel</Button><Button variant="contained" color="warning" disabled={balanceIsLoading||refundAdvanceM.isPending||Number(refundAmount)<=0||Number(refundAmount)>refundAvailable||(refundBook==='SPLIT'&&(Number(refundCashAmount||0)<=0||Number(refundCashAmount||0)>=Number(refundAmount||0)))} onClick={()=>refundAdvanceM.mutate()}>{refundAdvanceM.isPending?'Saving…':refundTarget?.all ? 'Confirm Return All' : refundTarget?.mode === 'credit' ? 'Refund Credit' : 'Return Advance'}</Button></DialogActions>
       </Dialog>
 
       <Dialog
@@ -2218,30 +2210,25 @@ export default function CustomerLedgerPage() {
             </Stack>
             <TextField label="Note" value={note} onChange={(e) => setNote(e.target.value)} multiline minRows={2} fullWidth />
 
-            <TextField
-              select
-              label="Also adjust bills for"
-              value={otherReceiptPartyId}
-              onChange={(e) => {
-                setOtherReceiptPartyId(String(e.target.value || ''))
-                setAdjustmentDrafts(
-                  Object.fromEntries(openBills.map((bill) => [Number(bill.bill_id), adjustmentDrafts[Number(bill.bill_id)] || '0'])),
-                )
+            <Autocomplete
+              options={(partiesQ.data || []).filter(p => p.id !== selectedParty?.id)}
+              value={otherReceiptParty || null}
+              filterOptions={filterCustomers}
+              getOptionKey={party => party.id}
+              getOptionLabel={party => [party.name, party.phone].filter(Boolean).join(' • ')}
+              isOptionEqualToValue={(a, b) => a.id === b.id}
+              onChange={(_, party) => {
+                setOtherReceiptPartyId(String(party?.id || ''))
+                setAdjustmentDrafts(Object.fromEntries(openBills.map(bill => [bill.bill_id, adjustmentDrafts[bill.bill_id] || '0'])))
               }}
-              helperText="Optional: choose another customer when this payer is settling their bill too."
-              fullWidth
-            >
-              <MenuItem value="">No other customer</MenuItem>
-              {(partiesQ.data || [])
-                .filter((party) => Number(party.id) !== Number(selectedParty?.id))
-                .map((party) => <MenuItem key={party.id} value={String(party.id)}>{party.name}</MenuItem>)}
-            </TextField>
+              renderInput={input => <TextField {...input} label="Also adjust bills for" placeholder="Optional name or phone" />}
+            />
 
             <Stack direction={{ xs: 'column', md: 'row' }} gap={1} justifyContent="space-between" alignItems={{ md: 'center' }}>
               <Typography variant="h6">Outstanding Bills</Typography>
               <Stack direction="row" gap={1}>
-                <Button variant="outlined" onClick={fillAdjustmentsFromReceipt} disabled={receiptTotal <= 0 || (receiptEntryBills.length === 0 && openLoans.length === 0)}>
-                  Auto Fill
+                <Button variant="outlined" onClick={fillAdjustmentsFromReceipt} disabled={receiptTotal <= loanAdjustmentTotal || receiptEntryBills.length === 0}>
+                  Auto Fill Bills
                 </Button>
                 <Button variant="outlined" color="inherit" onClick={clearReceiptAdjustments} disabled={receiptEntryBills.length === 0 && openLoans.length === 0}>
                   Clear
@@ -2313,7 +2300,9 @@ export default function CustomerLedgerPage() {
             </Box>
 
             <Divider />
-            <Typography variant="h6">Pending Loans</Typography>
+            <Typography variant="h6">Loan repayment (optional)</Typography>
+            <Typography variant="body2">Enter a loan amount only if the customer is repaying a loan. It posts separately to Customer Loan Accounts.</Typography>
+            {loansQ.isError && <Alert severity="error" action={<Button onClick={() => void loansQ.refetch()}>Retry</Button>}>Could not load loans.</Alert>}
             <Box sx={{ overflowX: 'auto' }}>
               <table className="table">
                 <thead>
@@ -2351,10 +2340,7 @@ export default function CustomerLedgerPage() {
                             type="number"
                             value={loanAdjustmentDrafts[key] ?? '0'}
                             onChange={(e) => setLoanAdjustmentDrafts((prev) => ({ ...prev, [key]: normalizeAmountInput(e.target.value) }))}
-                            onFocus={() => {
-                              if (Number(loanAdjustmentDrafts[key] || 0) > 0 || remainingForThis <= 0) return
-                              setLoanAdjustmentDrafts((prev) => ({ ...prev, [key]: money(Math.min(Number(loan.outstanding_amount || 0), remainingForThis)) }))
-                            }}
+                            inputProps={{ min: 0, step: 0.01, 'aria-label': `Repay ${loan.loan_book} loan #${loan.loan_entry_id}` }}
                             onBlur={(e) => {
                               const value = Math.max(0, Math.min(Number(e.currentTarget.value || 0), Number(loan.outstanding_amount || 0), remainingForThis))
                               setLoanAdjustmentDrafts((prev) => ({ ...prev, [key]: money(value) }))
@@ -2366,8 +2352,8 @@ export default function CustomerLedgerPage() {
                       </tr>
                     )
                   })}
-                  {openLoans.length === 0 && (
-                    <tr><td colSpan={6}><Box p={2} color="text.secondary">No pending loans for this customer.</Box></td></tr>
+                  {openLoans.length === 0 && !loansQ.isError && (
+                    <tr><td colSpan={6}><Box p={2} color="text.secondary">{loansQ.isFetching ? 'Loading loans…' : 'No pending loans for this customer.'}</Box></td></tr>
                   )}
                 </tbody>
               </table>
@@ -2469,7 +2455,7 @@ export default function CustomerLedgerPage() {
               <Typography variant="h6">Bill Adjustments</Typography>
               <Stack direction="row" gap={1}>
                 <Button variant="outlined" onClick={fillApplyFromAdvance} disabled={applyAvailable <= 0 || openBillsForReceipt.length === 0}>
-                  Auto Fill
+                  Auto Fill Bills
                 </Button>
                 <Button variant="outlined" color="inherit" onClick={clearApplyAdjustments} disabled={openBillsForReceipt.length === 0}>
                   Clear
@@ -2839,7 +2825,7 @@ export default function CustomerLedgerPage() {
                 ) : null}
                 {!billDetail.is_deleted ? (
                   <Box sx={{ pt: 1 }}>
-                    <Button size="small" variant="outlined" startIcon={<EditIcon />} onClick={() => setBillEditOpen(true)}>
+                    <Button size="small" variant="outlined" startIcon={<EditIcon />} onClick={() => openBillEditor(billDetail?.id)}>
                       Edit Bill
                     </Button>
                   </Box>
@@ -2908,15 +2894,6 @@ export default function CustomerLedgerPage() {
         <DialogActions><Button onClick={()=>setWriteoffBill(null)}>Cancel</Button><Button variant="contained" color="warning" disabled={writeoffM.isPending||Number(writeoffAmount)<=0||Number(writeoffAmount)>Number(writeoffBill?.outstanding_amount)} onClick={()=>writeoffM.mutate()}>Confirm Write-off</Button></DialogActions>
       </Dialog>
 
-      <BillEditDialog
-        open={billEditOpen}
-        bill={billDetail}
-        onClose={() => setBillEditOpen(false)}
-        onSaved={(updated) => {
-          setBillDetail(updated)
-          refreshLedgerQueries()
-        }}
-      />
     </Stack>
     )
   }
@@ -2935,5 +2912,5 @@ export default function CustomerLedgerPage() {
   function modeChip(receiptMode: string) {
     const normalized = String(receiptMode || '').toUpperCase()
     const color = normalized === 'CASH' ? 'success' : normalized === 'ONLINE' ? 'primary' : 'secondary'
-    return <Chip size="small" color={color as any} variant="outlined" label={normalized || '-'} sx={{ fontWeight: 800 }} />
+    return <Chip size="small" color={color as any} variant="outlined" label={normalized.replaceAll('_', ' ') || '-'} sx={{ fontWeight: 800 }} />
   }

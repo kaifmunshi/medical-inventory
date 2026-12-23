@@ -1,3 +1,4 @@
+import type { RequestError } from '../../lib/requestError'
 import { useState } from 'react'
 import {
   Alert,
@@ -36,6 +37,7 @@ import {
 import type { Customer } from '../../lib/types'
 import { useToast } from '../../components/ui/Toaster'
 import { useNavigate } from 'react-router-dom'
+import { LIVE_FINANCIAL_QUERY_OPTIONS } from '../../lib/financialQueries'
 
 function formatDate(dt?: string) {
   if (!dt) return '-'
@@ -95,6 +97,7 @@ export default function CustomersPage() {
   const customersQ = useQuery<Customer[], Error>({
     queryKey: ['customers', q, archivedOnly],
     queryFn: () => fetchCustomers({ q: q.trim() || undefined, limit: 1000, archived_only: archivedOnly }),
+    ...LIVE_FINANCIAL_QUERY_OPTIONS,
   })
   const keepSummaryQ = useQuery<CustomerSummary, Error>({
     queryKey: ['customer-summary', keepCustomer?.id, 'with-note-matches'],
@@ -130,7 +133,7 @@ export default function CustomersPage() {
       setOpeningBalance('0')
       setNameError('')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to create customer'
       toast.push(String(msg), 'error')
     },
@@ -150,7 +153,7 @@ export default function CustomersPage() {
       setOpeningBalance('0')
       setNameError('')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to update customer'
       toast.push(String(msg), 'error')
     },
@@ -171,7 +174,7 @@ export default function CustomersPage() {
       setRemoveCustomer(null)
       setSelectedExtraBillIds([])
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to club customers'
       toast.push(String(msg), 'error')
     },

@@ -9,6 +9,7 @@ type SalesReportLinkParams = {
 }
 
 type StockReportLinkParams = {
+  categoryId?: number
   q?: string
   name?: string
   brand?: string | null
@@ -51,6 +52,7 @@ export function buildStockReportLink(params: StockReportLinkParams = {}) {
 
   if (q) query.set('q', q)
   if (name) query.set('stock_name', name)
+  if (params.categoryId != null) query.set('stock_category', String(params.categoryId))
   if (brand) query.set('stock_brand', brand)
   if (reason) query.set('stock_reason', reason)
   if (params.from !== undefined) query.set('from', params.from)

@@ -1,3 +1,4 @@
+import { toYMD } from '../../lib/date'
 // frontend/src/pages/Inventory/ItemForm.tsx
 import {
   Drawer,
@@ -64,7 +65,7 @@ export default function ItemForm({
   categories = [],
 }: ItemFormProps) {
   // YYYY-MM-DD for today's date (used to block past expiries for brand-new entries)
-  const today = React.useMemo(() => new Date().toISOString().slice(0, 10), [])
+  const today = React.useMemo(() => toYMD(new Date()), [])
 
   const {
     register,

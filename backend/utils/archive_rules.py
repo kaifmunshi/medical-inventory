@@ -3,16 +3,31 @@ from typing import Optional
 from sqlalchemy import func, or_
 from sqlmodel import select
 
-from backend.models import Item
+from backend.models import InventoryLot, Item, Product
 
 
 def _norm(s: Optional[str]) -> str:
     return (s or "").strip()
 
 
+def inventory_category(item):
+    """Item override, then lot product, then direct product without a lot."""
+    lot_product = (
+        select(InventoryLot.product_id)
+        .where(InventoryLot.legacy_item_id == item.id)
+        .order_by(InventoryLot.id.desc()).limit(1).correlate(item).scalar_subquery()
+    )
+    linked_category = (
+        select(Product.category_id)
+        .where(Product.id == func.coalesce(lot_product, item.product_id))
+        .correlate(item).scalar_subquery()
+    )
+    return func.coalesce(item.category_id, linked_category, 0)
+
+
 def apply_archive_rules(session, item: Item) -> bool:
     """
-    Deterministic visibility rules for a (name+brand) group:
+    Deterministic visibility rules for a (name+brand+category) group:
     - If any batch has stock > 0:
       - show only in-stock batches (unarchive them)
       - hide zero-stock batches (archive them)
@@ -27,11 +42,17 @@ def apply_archive_rules(session, item: Item) -> bool:
     n = _norm(item.name)
     b = _norm(item.brand)  # treat None/"" same
 
-    group_stmt = select(Item).where(func.lower(Item.name) == func.lower(n))
+    category = item.category_id
+    if category is None and item.id is not None:
+        category = session.exec(select(inventory_category(Item)).where(Item.id == item.id)).first()
+    group_stmt = select(Item).where(
+        func.lower(func.trim(Item.name)) == n.lower(),
+        inventory_category(Item) == (category or 0),
+    )
     if b == "":
         group_stmt = group_stmt.where(or_(Item.brand.is_(None), func.trim(Item.brand) == ""))
     else:
-        group_stmt = group_stmt.where(func.lower(func.coalesce(Item.brand, "")) == func.lower(b))
+        group_stmt = group_stmt.where(func.lower(func.trim(func.coalesce(Item.brand, ""))) == func.lower(b))
 
     group = session.exec(group_stmt).all()
     if not group:

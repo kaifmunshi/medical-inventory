@@ -452,6 +452,7 @@ export interface OpenBill {
 }
 
 export interface PartyReceipt {
+  sales_return_id?: number | null
   id: ID
   party_id: ID
   received_at: string
@@ -471,6 +472,7 @@ export interface PartyReceipt {
 }
 
 export interface CustomerAdvanceRefund {
+  receipt_ids?: number[]
   id: ID
   receipt_id: ID
   party_id: ID

@@ -1,3 +1,5 @@
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Box,
@@ -19,7 +21,7 @@ import {
 import CloseIcon from '@mui/icons-material/Close'
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { listReturns, getReturn, getExchangeByReturn, getReturnHistory, updateReturnRefundMode } from '../../services/returns'
+import { undoSalesReturn, listReturns, getReturn, getExchangeByReturn, getReturnHistory, updateReturnRefundMode } from '../../services/returns'
 import { getBill } from '../../services/billing'
 import { fetchCustomers, getCustomerSummary } from '../../services/customers'
 import { fetchDebtorLedger, fetchParty, fetchPartyReceipts } from '../../services/parties'
@@ -192,7 +194,7 @@ function auditPaymentSummary(detailsJson?: string | null) {
     const before = details?.before
     const after = details?.after
     if (!before || !after) return null
-    const summary = (value: any) => `${String(value?.refund_mode || '-').toUpperCase()} | Credit ₹${money(value?.credit_amount)} | Cash ₹${money(value?.refund_cash)} | Online ₹${money(value?.refund_online)}`
+    const summary = (value: any) => `${String(value?.refund_mode || '-').replaceAll('_', ' ').toUpperCase()} | Credit ₹${money(value?.credit_amount)} | Cash ₹${money(value?.refund_cash)} | Online ₹${money(value?.refund_online)}`
     return `${summary(before)} → ${summary(after)}`
   } catch {
     return null
@@ -212,12 +214,25 @@ function adjustedLineRefund(row: any, items: any[], it: any, salePrice: number) 
 }
 
 export default function ReturnsReport(props: {
-  from: string
-  to: string
-  setExportFn: (fn: () => void) => void
-  setExportDisabled: (v: boolean) => void
+  from?: string
+  to?: string
+  setExportFn?: (fn: () => void) => void
+  setExportDisabled?: (v: boolean) => void
+  salesOnly?: boolean
+  onSettlementChanged?: (billId?: number | null) => void
 }) {
-  const { from, to, setExportFn, setExportDisabled } = props
+  const { setExportFn, setExportDisabled, salesOnly } = props
+  const [start, setStart] = useState('')
+  const [end, setEnd] = useState('')
+  const [search, setSearch] = useState('')
+  const [term, setTerm] = useState('')
+  const [settlement, setSettlement] = useState('')
+  const from = props.from ?? start
+  const to = props.to ?? end
+  useEffect(() => {
+    const timer = setTimeout(() => setTerm(search.trim()), 250)
+    return () => clearTimeout(timer)
+  }, [search])
   const toast = useToast()
   const queryClient = useQueryClient()
   const { hasMinRole } = useUserSession()
@@ -230,7 +245,7 @@ export default function ReturnsReport(props: {
   const [billReturnItems, setBillReturnItems] = useState<any[]>([])
   const [billOpen, setBillOpen] = useState(false)
   const [paymentEditOpen, setPaymentEditOpen] = useState(false)
-  const [editMode, setEditMode] = useState<'cash' | 'online' | 'split' | 'credit'>('cash')
+  const [editMode, setEditMode] = useState<'cash' | 'online' | 'split' | 'credit' | 'customer_credit'>('cash')
   const [editCash, setEditCash] = useState('0')
   const [editOnline, setEditOnline] = useState('0')
   const [editReturnDate, setEditReturnDate] = useState('')
@@ -290,14 +305,16 @@ export default function ReturnsReport(props: {
     }
   }
 
+  const pageSize = salesOnly ? 50 : 500
   const qRets = useInfiniteQuery({
-    queryKey: ['rpt-returns', from, to],
-    enabled: true,
+    queryKey: ['rpt-returns', from, to, salesOnly, term, settlement],
     initialPageParam: 0,
-    queryFn: async () => {
-      return await listReturns({ from_date: from, to_date: to, limit: 500 })
-    },
-    getNextPageParam: () => undefined,
+    queryFn: ({ pageParam }) => listReturns({
+      from_date: from || undefined, to_date: to || undefined, limit: pageSize, offset: pageParam,
+      sales_only: salesOnly, search: term || undefined, settlement: settlement || undefined,
+    }),
+    getNextPageParam: (last, pages) => last.length === pageSize ? pages.length * pageSize : undefined,
+    staleTime: 0,
   })
 
   const historyQ = useQuery({
@@ -331,7 +348,7 @@ export default function ReturnsReport(props: {
   }, [returnsRaw])
 
   async function openDetail(row: any) {
-    try {
+    if (!salesOnly) try {
       const ex = await getExchangeByReturn(row.id)
       let sourceBill: any = null
       if (ex.source_bill_id) {
@@ -378,7 +395,8 @@ export default function ReturnsReport(props: {
       setBillDetail(bill)
       setBillReturnItems(returnItems || [])
       setBillOpen(true)
-    } catch (err: any) {
+    } catch (caught) {
+      const err = requestError(caught)
       toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to load bill'), 'error')
     }
   }
@@ -391,7 +409,7 @@ export default function ReturnsReport(props: {
 
   function openPaymentEditor() {
     if (!detail || detail.kind !== 'return') return
-    const mode = inferReturnRefundMode(detail) as 'cash' | 'online' | 'split' | 'credit'
+    const mode = inferReturnRefundMode(detail) as 'cash' | 'online' | 'split' | 'credit' | 'customer_credit'
     const returnValue = Number(detail.subtotal_return || 0)
     const bill = detail.source_bill || {}
     const cashPaid = Math.max(0, Number(bill.payment_cash || 0))
@@ -402,6 +420,17 @@ export default function ReturnsReport(props: {
     setEditReturnDate(String(detail.date_time || '').slice(0, 10))
     setPaymentEditOpen(true)
   }
+
+  const undo = useMutation({
+    mutationFn: undoSalesReturn,
+    onSuccess: async () => {
+      setOpen(false)
+      props.onSettlementChanged?.(detail?.source_bill_id)
+      await queryClient.invalidateQueries()
+      toast.push('Sales return reversed', 'success')
+    },
+    onError: (err: RequestError) => toast.push(String(err.response?.data?.detail || err.message || 'Undo failed'), 'error'),
+  })
 
   const mUpdatePayment = useMutation({
     mutationFn: async () => {
@@ -416,22 +445,31 @@ export default function ReturnsReport(props: {
     onSuccess: async (updated) => {
       setDetail((current: any) => ({ ...current, ...updated, kind: 'return' }))
       setPaymentEditOpen(false)
+      props.onSettlementChanged?.(updated.source_bill_id)
+      if (updated.source_bill_id) {
+        const source = await getBill(updated.source_bill_id).catch(() => null)
+        if (source) {
+          setDetail((current: typeof updated | null) => current && ({ ...current, source_bill: source }))
+          setCustomerAccount(await loadBalanceAccountForBill(source).catch(() => null))
+        }
+      }
       await qRets.refetch()
       await historyQ.refetch()
       queryClient.invalidateQueries()
       toast.push('Sales return settlement updated', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update settlement'), 'error')
     },
   })
 
   // export
   useEffect(() => {
+    if (!setExportDisabled || !setExportFn) return
     setExportDisabled(detailRows.length === 0)
     setExportFn(() => () => {
       const header = ['Sales Return ID', 'Date/Time', 'Lines', 'Total Settled', 'Credit Adjusted', 'Cash Refund', 'Online Refund', 'Settlement Mode', 'Notes']
-      const body = detailRows.map((r: any) => [
+      const body = detailRows.map((r) => [
         r.id,
         r.date,
         r.linesCount,
@@ -456,6 +494,21 @@ export default function ReturnsReport(props: {
 
   return (
     <>
+      {salesOnly && <Stack gap={1.5} mb={2}>
+        <Typography variant="h6">Sales Return History</Typography>
+        <Stack direction={{ xs: 'column', md: 'row' }} gap={1}>
+          <TextField size="small" sx={{ flex: 1 }} label="Return, bill, customer or item" value={search} onChange={e => setSearch(e.target.value)} />
+          <TextField size="small" type="date" label="From" InputLabelProps={{ shrink: true }} value={start} onChange={e => setStart(e.target.value)} />
+          <TextField size="small" type="date" label="To" InputLabelProps={{ shrink: true }} value={end} onChange={e => setEnd(e.target.value)} />
+          <TextField select size="small" label="Settlement" sx={{ minWidth: 180 }} value={settlement} onChange={e => setSettlement(e.target.value)}>
+            <MenuItem value="">All</MenuItem>
+            <MenuItem value="cash">Cash</MenuItem><MenuItem value="online">Online</MenuItem>
+            <MenuItem value="split">Split</MenuItem><MenuItem value="credit">Bill adjustment</MenuItem>
+            <MenuItem value="customer_credit">Customer credit</MenuItem>
+          </TextField>
+          <Button onClick={() => { setSearch(''); setStart(''); setEnd(''); setSettlement('') }}>Clear</Button>
+        </Stack>
+      </Stack>}
       <Box sx={{ width: '100%', minWidth: 0, overflowX: 'hidden' }}>
         <table className="table reports-returns-table">
           <colgroup>
@@ -484,7 +537,7 @@ export default function ReturnsReport(props: {
           </thead>
 
           <tbody>
-            {detailRows.map((r: any) => (
+            {detailRows.map((r) => (
               <tr key={`r-${r.id}`}>
                 <td>
                   <Tooltip title={r.itemsPreview} arrow placement="top">
@@ -499,8 +552,8 @@ export default function ReturnsReport(props: {
                 <td>{money(r.raw?.credit_amount)}</td>
                 <td>{money(r.raw?.refund_cash)}</td>
                 <td>{money(r.raw?.refund_online)}</td>
-                <td>{String(r.refundMode || '').toUpperCase()}</td>
-                <td>{r.notes}</td>
+                <td>{r.refundMode === 'customer_credit' ? 'Customer credit' : r.refundMode === 'credit' ? 'Bill adjustment' : String(r.refundMode || '').toUpperCase()}</td>
+                <td>{salesOnly && <Typography variant="body2">Bill #{r.raw.source_bill_id || '—'} · {r.itemsPreview}</Typography>}{r.notes}</td>
               </tr>
             ))}
 
@@ -517,6 +570,7 @@ export default function ReturnsReport(props: {
         </table>
       </Box>
 
+      {qRets.hasNextPage && <Button disabled={qRets.isFetchingNextPage} onClick={() => void qRets.fetchNextPage()}>Load more returns</Button>}
       {qRets.isLoading && (
         <Box sx={{ py: 2, textAlign: 'center' }}>
           <Typography variant="body2">Loading…</Typography>
@@ -708,7 +762,7 @@ export default function ReturnsReport(props: {
                   const credited = Number(detail.credit_amount || 0)
                   return <>
                 <Typography>
-                  Settlement Mode: <b>{String(mode).toUpperCase()}</b>
+                  Settlement Mode: <b>{String(mode).replace('_', ' ').toUpperCase()}</b>
                 </Typography>
                 <Typography>
                   Total Settled: <b>₹{money(credited + paid)}</b>
@@ -719,6 +773,10 @@ export default function ReturnsReport(props: {
                 <Button size="small" variant="outlined" onClick={openPaymentEditor} disabled={!canEditPayment}>
                   Edit Settlement
                 </Button>
+                {salesOnly && canEditPayment && <Button size="small" color="error" disabled={undo.isPending}
+                  onClick={() => {
+                    if (window.confirm(`Undo sales return #${detail.id} for Rs ${money(actualRefundTotal(detail))}? This reverses stock and settlement.`)) undo.mutate(Number(detail.id))
+                  }}>Undo Return</Button>}
                 {!canEditPayment ? <Typography variant="caption" color="text.secondary">Manager access required to edit.</Typography> : null}
               </Stack>
 
@@ -759,7 +817,7 @@ export default function ReturnsReport(props: {
                     ) : null}
                   </Stack>
                   <Typography variant="caption" color="text.secondary">
-                    Credit reduces the customer receivable. Cash and online refunds are reflected in Cashbook and Bank Book only.
+                    Customer credit stays on the ledger. Bill adjustments reduce outstanding bills. Cash and online refunds go to their respective books.
                   </Typography>
                 </Stack>
               </Paper>
@@ -872,7 +930,7 @@ export default function ReturnsReport(props: {
         <DialogContent dividers>
           <Stack gap={2} sx={{ pt: 0.5 }}>
             <Typography variant="body2" color="text.secondary">
-              Sales return value: ₹{money(detail?.subtotal_return)}. Credit is recalculated against the source bill balance; cash and online are direct refunds. Amounts may differ by up to ₹20 for manual rounding.
+              Sales return value: ₹{money(detail?.subtotal_return)}. Customer credit stays on account. Bill adjustments reduce the outstanding balance; cash and online are direct refunds. Amounts may differ by up to ₹20 for manual rounding.
             </Typography>
             <Paper variant="outlined" sx={{ p: 1.25, borderRadius: 2 }}>
               <Stack gap={1}>
@@ -932,7 +990,7 @@ export default function ReturnsReport(props: {
               label="Settlement Mode"
               value={editMode}
               onChange={(event) => {
-                const next = event.target.value as 'cash' | 'online' | 'split' | 'credit'
+                const next = event.target.value as 'cash' | 'online' | 'split' | 'credit' | 'customer_credit'
                 const returnValue = Number(detail?.subtotal_return || 0)
                 const cashPaid = Math.max(0, Number(detail?.source_bill?.payment_cash || 0))
                 const onlinePaid = Math.max(0, Number(detail?.source_bill?.payment_online || 0))
@@ -944,12 +1002,13 @@ export default function ReturnsReport(props: {
                   setEditCash(String(cashPart))
                   setEditOnline(String(Math.min(Math.max(0, returnValue - cashPart), onlinePaid)))
                 }
-                if (next === 'credit') { setEditCash('0'); setEditOnline('0') }
+                if (next === 'credit' || next === 'customer_credit') { setEditCash('0'); setEditOnline('0') }
               }}
             >
               <MenuItem value="cash">Cash</MenuItem>
               <MenuItem value="online">Online</MenuItem>
               <MenuItem value="split">Split</MenuItem>
+              {detail?.source_bill?.customer_id || detail?.source_bill?.party_id ? <MenuItem value="customer_credit">Customer credit</MenuItem> : null}
               {detail?.source_bill_id ? <MenuItem value="credit">Credit to Source Bill</MenuItem> : null}
             </TextField>
             {editMode === 'cash' || editMode === 'split' ? (
@@ -959,10 +1018,10 @@ export default function ReturnsReport(props: {
               <TextField label="Online Paid to Customer" type="number" value={editOnline} onChange={(event) => setEditOnline(event.target.value)} inputProps={{ min: 0, step: 0.01 }} />
             ) : null}
             <Typography variant="body2">
-              Direct refund now:{' '}
+              {editMode === 'customer_credit' ? 'Customer credit' : 'Direct refund now'}{' '}
               <b>
                 ₹{money(
-                  (editMode === 'cash' || editMode === 'split' ? Number(editCash || 0) : 0)
+                  editMode === 'customer_credit' ? Number(detail?.subtotal_return || 0) : (editMode === 'cash' || editMode === 'split' ? Number(editCash || 0) : 0)
                   + (editMode === 'online' || editMode === 'split' ? Number(editOnline || 0) : 0)
                 )}
               </b>

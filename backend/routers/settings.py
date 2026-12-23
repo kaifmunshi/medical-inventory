@@ -6,7 +6,8 @@ from sqlalchemy import func, or_
 from sqlmodel import select
 
 from backend.controls import log_audit
-from backend.db import get_session
+from backend.db import DB_FILE, STARTUP_HEALTH, get_session
+from backend.db_health import check_database
 from backend.models import (
     AuditLog,
     AuditLogOut,
@@ -18,6 +19,11 @@ from backend.models import (
 from backend.security import require_min_role
 
 router = APIRouter()
+
+
+@router.get("/database-health")
+def database_health(recheck: bool = False):
+    return check_database(DB_FILE) if recheck else STARTUP_HEALTH
 
 
 def _normalize_ymd(raw: str) -> str:

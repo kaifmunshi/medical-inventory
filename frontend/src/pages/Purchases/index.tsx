@@ -1,3 +1,6 @@
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
+import { toYMD } from '../../lib/date'
 import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   Autocomplete,
@@ -363,7 +366,7 @@ export default function PurchasesPage() {
   const toast = useToast()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
-  const today = new Date().toISOString().slice(0, 10)
+  const today = toYMD(new Date())
 
   const [filterPartyId, setFilterPartyId] = useState<number | null>(null)
   const [filterFromDate, setFilterFromDate] = useState('')
@@ -599,7 +602,7 @@ export default function PurchasesPage() {
       resetFreeStockForm()
       setFreeStockOpen(false)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to add free stock'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to add free stock'), 'error'),
   })
 
   const updateM = useMutation({
@@ -656,7 +659,7 @@ export default function PurchasesPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
       resetPaymentForm()
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to save payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to save payment'), 'error'),
   })
 
   const updatePaymentM = useMutation({
@@ -674,7 +677,7 @@ export default function PurchasesPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
       resetPaymentForm()
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to update payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to update payment'), 'error'),
   })
 
   const deletePaymentM = useMutation({
@@ -692,7 +695,7 @@ export default function PurchasesPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
       setDeletePaymentTarget(null)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to delete payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to delete payment'), 'error'),
   })
 
   const restorePaymentM = useMutation({
@@ -709,7 +712,7 @@ export default function PurchasesPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-purchase-payments-day'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to restore payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to restore payment'), 'error'),
   })
 
   const cancelM = useMutation({
@@ -726,7 +729,7 @@ export default function PurchasesPage() {
       setCancelConfirmOpen(false)
       setSelectedPurchaseId(null)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to cancel purchase'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to cancel purchase'), 'error'),
   })
 
   const replaceItemsM = useMutation({
@@ -742,7 +745,7 @@ export default function PurchasesPage() {
       queryClient.invalidateQueries({ queryKey: ['dash-inventory'] })
       setEditItemsOpen(false)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to replace purchase items'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to replace purchase items'), 'error'),
   })
 
   const createSupplierM = useMutation({
@@ -758,7 +761,7 @@ export default function PurchasesPage() {
       setNewSupplierPhone('')
       setNewSupplierGst('')
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to add supplier'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to add supplier'), 'error'),
   })
 
   const createCategoryM = useMutation({
@@ -775,7 +778,7 @@ export default function PurchasesPage() {
       setCategoryTargetKey(null)
       setNewCategoryName('')
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to add category'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to add category'), 'error'),
   })
 
   const createBrandM = useMutation({
@@ -792,7 +795,7 @@ export default function PurchasesPage() {
       setBrandTargetKey(null)
       setNewBrandName('')
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to add brand'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to add brand'), 'error'),
   })
 
   const subtotal = useMemo(
@@ -1324,7 +1327,8 @@ export default function PurchasesPage() {
     try {
       const ok = await confirmNewProductNames(activeItems)
       if (!ok) return
-    } catch (err: any) {
+    } catch (caught) {
+      const err = requestError(caught)
       toast.push(String(err?.response?.data?.detail || err?.message || 'Could not check similar products'), 'error')
       return
     }
@@ -1396,7 +1400,8 @@ export default function PurchasesPage() {
     try {
       const ok = await confirmNewProductNames(activeItems)
       if (!ok) return
-    } catch (err: any) {
+    } catch (caught) {
+      const err = requestError(caught)
       toast.push(String(err?.response?.data?.detail || err?.message || 'Could not check similar products'), 'error')
       return
     }
@@ -1517,7 +1522,8 @@ export default function PurchasesPage() {
     try {
       const ok = await confirmNewProductNames(activeItems)
       if (!ok) return
-    } catch (err: any) {
+    } catch (caught) {
+      const err = requestError(caught)
       toast.push(String(err?.response?.data?.detail || err?.message || 'Could not check similar products'), 'error')
       return
     }

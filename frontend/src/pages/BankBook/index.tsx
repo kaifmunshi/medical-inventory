@@ -1,3 +1,5 @@
+import { bookBalances } from '../../lib/bookBalances'
+import type { RequestError } from '../../lib/requestError'
 import { Fragment, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import {
   Alert,
@@ -52,7 +54,7 @@ import { fetchPurchaseReturns } from '../../services/purchaseReturns'
 import { listExchangeRecords, listReturns } from '../../services/returns'
 import { createParty, deletePartyReceipt, fetchParties, fetchReceipts, updatePartyReceipt } from '../../services/parties'
 import { toYMD } from '../../lib/date'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
 import { useToast } from '../../components/ui/Toaster'
 import { fetchFinancialYears } from '../../services/settings'
@@ -418,7 +420,7 @@ export default function BankBookPage() {
   const [billOpen, setBillOpen] = useState(false)
   const [billLoading, setBillLoading] = useState(false)
   const [billDetail, setBillDetail] = useState<any | null>(null)
-  const [billEditOpen, setBillEditOpen] = useState(false)
+  const openBillEditor = useEditBill()
   const [editRow, setEditRow] = useState<any | null>(null)
   const [editType, setEditType] = useState<BankbookType>('RECEIPT')
   const [editMode, setEditMode] = useState<BankbookMode>('UPI')
@@ -454,7 +456,7 @@ export default function BankBookPage() {
   const debtorsQ = useQuery({queryKey:['bankbook-loan-debtors'],queryFn:()=>fetchParties({party_group:'SUNDRY_DEBTOR',is_active:true})})
   const returnLoansQ=useQuery({queryKey:['bankbook-return-loans',loanPartyId],queryFn:()=>fetchLoans({party_id:Number(loanPartyId),open_only:true}),enabled:entryType==='LOAN_REPAYMENT'&&Boolean(loanPartyId)})
   const editReturnLoansQ=useQuery({queryKey:['bankbook-edit-return-loans',editLoanPartyId],queryFn:()=>fetchLoans({party_id:Number(editLoanPartyId),open_only:false}),enabled:editType==='LOAN_REPAYMENT'&&Boolean(editLoanPartyId)})
-  const createClientM = useMutation({mutationFn:()=>createParty({name:newClientName.trim(),phone:newClientPhone.trim()||undefined,party_group:'SUNDRY_DEBTOR',notes:'Loan-only borrower account'}),onSuccess:p=>{if(newClientForEdit)setEditLoanPartyId(String(p.id));else setLoanPartyId(String(p.id));setNewClientOpen(false);setNewClientForEdit(false);setNewClientName('');setNewClientPhone('');qc.invalidateQueries({queryKey:['bankbook-loan-debtors']});toast.push('Loan borrower account created','success')},onError:(e:any)=>toast.push(String(e?.response?.data?.detail||e?.message||'Failed to add borrower'),'error')})
+  const createClientM = useMutation({mutationFn:()=>createParty({name:newClientName.trim(),phone:newClientPhone.trim()||undefined,party_group:'SUNDRY_DEBTOR',notes:'Loan-only borrower account'}),onSuccess:p=>{if(newClientForEdit)setEditLoanPartyId(String(p.id));else setLoanPartyId(String(p.id));setNewClientOpen(false);setNewClientForEdit(false);setNewClientName('');setNewClientPhone('');qc.invalidateQueries({queryKey:['bankbook-loan-debtors']});toast.push('Loan borrower account created','success')},onError: (e: RequestError)=>toast.push(String(e?.response?.data?.detail||e?.message||'Failed to add borrower'),'error')})
 
   const refreshCustomerDepositQueries = () => {
     qc.invalidateQueries({ queryKey: ['bankbook-receipts-day'] })
@@ -487,7 +489,7 @@ export default function BankBookPage() {
       refreshCustomerDepositQueries()
       toast.push('Customer deposit updated', 'success')
     },
-    onError: (e: any) => toast.push(errorMessage(e, 'Failed to update customer deposit'), 'error'),
+    onError: (e: RequestError) => toast.push(errorMessage(e, 'Failed to update customer deposit'), 'error'),
   })
 
   const deleteDepositM = useMutation({
@@ -497,7 +499,7 @@ export default function BankBookPage() {
       refreshCustomerDepositQueries()
       toast.push('Customer deposit deleted', 'success')
     },
-    onError: (e: any) => toast.push(errorMessage(e, 'Failed to delete customer deposit'), 'error'),
+    onError: (e: RequestError) => toast.push(errorMessage(e, 'Failed to delete customer deposit'), 'error'),
   })
 
   useEffect(() => {
@@ -542,11 +544,13 @@ export default function BankBookPage() {
     queryKey: ['bankbook-day', selectedDate],
     queryFn: () => getBankbookDay({ date: selectedDate }),
     enabled: recordsFilter === 'DAY',
+    staleTime: 0,
+    refetchOnMount: 'always',
   })
 
   const qDayPayments = useQuery({
     queryKey: ['bankbook-payments-day', selectedDate],
-    queryFn: () => listPayments({ from_date: selectedDate, to_date: selectedDate, limit: 500 }),
+    queryFn: () => fetchPagedRows((limit, offset) => listPayments({ from_date: selectedDate, to_date: selectedDate, limit, offset }), 500),
     enabled: recordsFilter === 'DAY',
   })
 
@@ -559,31 +563,31 @@ export default function BankBookPage() {
 
   const qDayPurchasePayments = useQuery({
     queryKey: ['bankbook-purchase-payments-day', selectedDate],
-    queryFn: () => listPurchasePayments({ from_date: selectedDate, to_date: selectedDate, limit: 500 }),
+    queryFn: () => fetchPagedRows((limit, offset) => listPurchasePayments({ from_date: selectedDate, to_date: selectedDate, limit, offset }), 500),
     enabled: recordsFilter === 'DAY',
   })
 
   const qDayPurchaseReturns = useQuery({
     queryKey: ['bankbook-purchase-returns-day', selectedDate],
-    queryFn: () => fetchPurchaseReturns({ from_date: selectedDate, to_date: selectedDate, limit: 1000 }),
+    queryFn: () => fetchPagedRows((limit, offset) => fetchPurchaseReturns({ from_date: selectedDate, to_date: selectedDate, limit, offset }), 1000),
     enabled: recordsFilter === 'DAY',
   })
 
   const qDayReturns = useQuery({
     queryKey: ['bankbook-returns-day', selectedDate],
-    queryFn: () => listReturns({ from_date: selectedDate, to_date: selectedDate, limit: 500 }),
+    queryFn: () => fetchPagedRows((limit, offset) => listReturns({ from_date: selectedDate, to_date: selectedDate, limit, offset }), 500),
     enabled: recordsFilter === 'DAY',
   })
 
   const qDayExchanges = useQuery({
     queryKey: ['bankbook-exchanges-day', selectedDate],
-    queryFn: () => listExchangeRecords({ from_date: selectedDate, to_date: selectedDate, limit: 500 }),
+    queryFn: () => fetchPagedRows((limit, offset) => listExchangeRecords({ from_date: selectedDate, to_date: selectedDate, limit, offset }), 500),
     enabled: recordsFilter === 'DAY',
   })
 
   const qDayCashbookContra = useQuery({
     queryKey: ['bankbook-cashbook-contra-day', selectedDate],
-    queryFn: () => listCashbookEntries({ from_date: selectedDate, to_date: selectedDate, entry_type: 'CONTRA', limit: 500 }),
+    queryFn: () => fetchPagedRows((limit, offset) => listCashbookEntries({ from_date: selectedDate, to_date: selectedDate, entry_type: 'CONTRA', limit, offset }), 500),
     enabled: recordsFilter === 'DAY',
   })
 
@@ -1222,27 +1226,17 @@ export default function BankBookPage() {
     enabled: recordsFilter === 'ALL' && allLedgerDates.length > 0,
   })
 
-  const dailySummaryByDate = useMemo(() => {
-    const out: Record<string, any> = {}
-    if (!allLedgerDates.length || !(qDailySummary.data || []).length) return out
-    let opening = Number(qDailySummary.data?.[0]?.opening_balance || 0)
-    for (const date of allLedgerDates) {
-      let receipts = 0, withdrawals = 0, expenses = 0, charges = 0
-      for (const row of ledgerRows as any[]) {
-        if (isoDate(row.created_at) !== date || String(row.entry_type || '').toUpperCase() === 'OPENING') continue
-        const type = String(row.entry_type || '').toUpperCase(); const value = Number(row.amount || 0)
-        if (type === 'RECEIPT' || type === 'LOAN_REPAYMENT') receipts += value
-        else if (type === 'WITHDRAWAL' || type === 'CONTRA') withdrawals += value
-        else expenses += value
-        if (row.source === 'BANKBOOK_CHARGE' || row.source === 'PURCHASE_PAYMENT_CHARGE') charges += value
-      }
-      const netChange = receipts - withdrawals - expenses
-      const closing = opening + netChange
-      out[date] = { date, opening_balance: opening, closing_balance: closing, summary: { receipts, withdrawals, expenses, charges, bank_out: withdrawals + expenses, net_change: netChange } }
-      opening = closing
-    }
-    return out
-  }, [allLedgerDates, ledgerRows, qDailySummary.data])
+  const bookQueries = recordsFilter === 'DAY'
+    ? [qDay, qDayPayments, qDayReceipts, qDayPurchasePayments, qDayPurchaseReturns, qDayReturns, qDayExchanges, qDayCashbookContra]
+    : [qAllBankbook, qAllPayments, qAllReceipts, qAllPurchasePayments, qAllPurchaseReturns, qAllReturns, qAllExchanges, qAllCashbookContra, ...(allLedgerDates.length ? [qDailySummary] : [])]
+
+  const bookValuesLoading = bookQueries.some(query => query.isFetching)
+  const bookError = !bookValuesLoading && bookQueries.some(query => query.isError || query.isPaused)
+
+  const dailySummaryByDate = useMemo(
+    () => bookBalances(ledgerRows, allLedgerDates, qDailySummary.data?.[0]?.opening_balance),
+    [allLedgerDates, ledgerRows, qDailySummary.data],
+  )
 
   const runningBalanceByRow = useMemo(() => {
     const balances = new Map<any, number>()
@@ -1488,19 +1482,19 @@ export default function BankBookPage() {
 
       <Paper sx={{ p: 2 }}>
         <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} flexWrap="wrap">
-          {recordsFilter === 'DAY' ? <Chip label={`Opening: Rs ${money(day?.opening_balance)}`} /> : null}
-          <Chip color="success" variant="outlined" label={`Deposits: Rs ${money(computed.receipts)}`} />
-          <Chip color="error" variant="outlined" label={`Expenses: Rs ${money(computed.expenses)}`} />
-          <Chip color="warning" variant="outlined" label={`Withdrawals: Rs ${money(computed.withdrawals)}`} />
-          <Chip color="secondary" variant="outlined" label={`Charges: Rs ${money(computed.charges)}`} />
+          {recordsFilter === 'DAY' ? <Chip label={bookError ? 'Opening: Unavailable' : bookValuesLoading ? 'Opening: Loading…' : `Opening: Rs ${money(day?.opening_balance)}`} /> : null}
+          <Chip color="success" variant="outlined" label={bookError ? 'Deposits: Unavailable' : bookValuesLoading ? 'Deposits: Loading…' : `Deposits: Rs ${money(computed.receipts)}`} />
+          <Chip color="error" variant="outlined" label={bookError ? 'Expenses: Unavailable' : bookValuesLoading ? 'Expenses: Loading…' : `Expenses: Rs ${money(computed.expenses)}`} />
+          <Chip color="warning" variant="outlined" label={bookError ? 'Withdrawals: Unavailable' : bookValuesLoading ? 'Withdrawals: Loading…' : `Withdrawals: Rs ${money(computed.withdrawals)}`} />
+          <Chip color="secondary" variant="outlined" label={bookError ? 'Charges: Unavailable' : bookValuesLoading ? 'Charges: Loading…' : `Charges: Rs ${money(computed.charges)}`} />
           {recordsFilter === 'DAY' ? (
             <Chip
               color="primary"
-              label={`Closing: Rs ${money(Number(day?.closing_balance ?? Number(day?.opening_balance || 0) + computed.netChange))}`}
+              label={bookError ? 'Closing: Unavailable' : bookValuesLoading ? 'Closing: Loading…' : `Closing: Rs ${money(Number(day?.closing_balance ?? Number(day?.opening_balance || 0) + computed.netChange))}`}
               sx={{ fontWeight: 700 }}
             />
           ) : (
-            <Chip color="primary" label={`Net: Rs ${money(computed.netChange)}`} sx={{ fontWeight: 700 }} />
+            <Chip color="primary" label={bookError ? 'Net: Unavailable' : bookValuesLoading ? 'Net: Loading…' : `Net: Rs ${money(computed.netChange)}`} sx={{ fontWeight: 700 }} />
           )}
         </Stack>
       </Paper>
@@ -1704,24 +1698,13 @@ export default function BankBookPage() {
               </TableRow>
             </TableHead>
             <TableBody>
-              {(recordsFilter === 'DAY'
-                ? qDay.isLoading ||
-                  qDayPayments.isLoading ||
-                  qDayReceipts.isLoading ||
-                  qDayPurchasePayments.isLoading ||
-                  qDayReturns.isLoading ||
-                  qDayExchanges.isLoading ||
-                  qDayCashbookContra.isLoading
-                : qAllBankbook.isLoading ||
-                  qAllPayments.isLoading ||
-                  qAllReceipts.isLoading ||
-                  qAllPurchasePayments.isLoading ||
-                  qAllReturns.isLoading ||
-                  qAllExchanges.isLoading ||
-                  qAllCashbookContra.isLoading ||
-                  qDailySummary.isLoading) ? (
+              {bookValuesLoading || bookError ? (
                 <TableRow>
-                  <TableCell colSpan={9}>Loading...</TableCell>
+                  <TableCell colSpan={9}>{bookError ? (
+                    <Alert severity="error" action={<Button onClick={() => bookQueries.forEach(q => { if (q.isError || q.isPaused) void q.refetch() })}>Retry</Button>}>
+                      Some transactions could not be loaded. Balances are unavailable.
+                    </Alert>
+                  ) : 'Loading…'}</TableCell>
                 </TableRow>
               ) : visibleRows.length === 0 ? (
                 <TableRow>
@@ -1975,7 +1958,7 @@ export default function BankBookPage() {
                 })
               )}
             </TableBody>
-            <TableFooter>
+            {!bookValuesLoading && !bookError && <TableFooter>
               <TableRow>
                 <TableCell colSpan={4}>
                   <b>Totals</b>
@@ -2005,7 +1988,7 @@ export default function BankBookPage() {
                   <TableCell align="right" sx={{ fontWeight: 800 }}>{money(ledgerClosingBalance)}</TableCell>
                 </TableRow>
               ) : null}
-            </TableFooter>
+            </TableFooter>}
           </Table>
         </TableContainer>
         <TablePagination
@@ -2123,7 +2106,7 @@ export default function BankBookPage() {
                     size="small"
                     variant="outlined"
                     startIcon={<EditIcon />}
-                    onClick={() => setBillEditOpen(true)}
+                    onClick={() => openBillEditor(billDetail?.id)}
                   >
                     Edit Bill
                   </Button>
@@ -2146,19 +2129,6 @@ export default function BankBookPage() {
           )}
         </DialogContent>
       </Dialog>
-      <BillEditDialog
-        open={billEditOpen}
-        bill={billDetail}
-        onClose={() => setBillEditOpen(false)}
-        onSaved={(updated) => {
-          setBillDetail(updated)
-          qc.invalidateQueries({ queryKey: ['bankbook-day', selectedDate] })
-          qc.invalidateQueries({ queryKey: ['bankbook-all-entries'] })
-          qc.invalidateQueries({ queryKey: ['bankbook-daily-summary'] })
-          qc.invalidateQueries({ queryKey: ['bankbook-payments-day'] })
-          qc.invalidateQueries({ queryKey: ['bankbook-all-payments'] })
-        }}
-      />
       <Dialog open={!!editDepositRow} onClose={() => !editDepositM.isPending && setEditDepositRow(null)} fullWidth maxWidth="sm">
         <DialogTitle>Edit Customer Deposit #{editDepositRow?.receipt_id}</DialogTitle>
         <DialogContent dividers>

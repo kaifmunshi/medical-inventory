@@ -222,6 +222,7 @@ def _sync_product_to_inventory_items(
     *,
     previous_name: Optional[str],
     previous_brand: Optional[str],
+    previous_category_id: Optional[int],
 ) -> int:
     if product.id is None:
         return 0
@@ -242,7 +243,11 @@ def _sync_product_to_inventory_items(
     previous_name_key = _product_name_key(previous_name)
     previous_brand_key = _brand_key(previous_brand)
     if previous_name_key:
-        legacy_stmt = select(Item).where(Item.product_id.is_(None))
+        legacy_stmt = select(Item).where(
+            Item.product_id.is_(None),
+            Item.category_id == previous_category_id,
+            ~select(InventoryLot.id).where(InventoryLot.legacy_item_id == Item.id).exists(),
+        )
         if previous_brand_key:
             legacy_stmt = legacy_stmt.where(func.lower(func.coalesce(Item.brand, "")) == previous_brand_key)
         else:
@@ -631,6 +636,7 @@ def create_product(payload: ProductCreate) -> ProductOut:
         if existing:
             previous_name = existing.name
             previous_brand = existing.brand
+            previous_category_id = existing.category_id
             existing.name = name
             existing.alias = alias
             existing.brand = brand
@@ -650,6 +656,7 @@ def create_product(payload: ProductCreate) -> ProductOut:
                 existing,
                 previous_name=previous_name,
                 previous_brand=previous_brand,
+                previous_category_id=previous_category_id,
             )
             synced_conversion = _sync_product_conversion_to_lots(session, existing)
             log_audit(
@@ -828,6 +835,7 @@ def update_product(product_id: int, payload: ProductUpdate) -> ProductOut:
                 row,
                 previous_name=previous_name,
                 previous_brand=previous_brand,
+                previous_category_id=previous_category_id,
             )
             if inventory_identity_changed
             else 0
@@ -951,6 +959,7 @@ def merge_product(source_product_id: int, target_product_id: int) -> ProductMerg
             target,
             previous_name=source.name,
             previous_brand=source.brand,
+            previous_category_id=source.category_id,
         )
 
         source.is_active = False

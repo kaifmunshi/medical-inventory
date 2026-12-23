@@ -1,3 +1,4 @@
+import { toYMD } from '../../lib/date'
 import { useMemo, useState } from 'react'
 import {
   Box,
@@ -19,7 +20,7 @@ function money(n: number | string | null | undefined) {
 }
 
 function todayYmd() {
-  return new Date().toISOString().slice(0, 10)
+  return toYMD(new Date())
 }
 
 function rowChipColor(type: VoucherDayBookRow['voucher_type']) {

@@ -4,6 +4,7 @@ from typing import List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import text
 from sqlmodel import select
+from sqlalchemy import case, func
 
 from backend.accounting import mark_voucher_deleted, post_loan_voucher, sync_suspense_book_voucher
 from backend.controls import assert_financial_year_unlocked
@@ -110,62 +111,38 @@ def _sum_rows(rows: List[BankbookEntry]):
 
 
 def _sum_bill_online(session, *, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> float:
-    receipt_adjustment_payment_ids = {
-        int(row.bill_payment_id)
-        for row in session.exec(
-            select(ReceiptBillAdjustment)
-            .join(PartyReceipt, PartyReceipt.id == ReceiptBillAdjustment.receipt_id)
-            .where(ReceiptBillAdjustment.bill_payment_id.is_not(None))
-            .where(PartyReceipt.is_deleted == False)  # noqa: E712
-        ).all()
-        if row.bill_payment_id is not None
-    }
-    stmt = (
-        select(BillPayment)
-        .join(Bill, Bill.id == BillPayment.bill_id)
-        .where(Bill.is_deleted == False)  # noqa: E712
-        .where(BillPayment.is_deleted == False)  # noqa: E712
+    allocated = (
+        select(ReceiptBillAdjustment.bill_payment_id)
+        .join(PartyReceipt, PartyReceipt.id == ReceiptBillAdjustment.receipt_id)
+        .where(ReceiptBillAdjustment.bill_payment_id.is_not(None), PartyReceipt.is_deleted == False)
     )
+    payments = (
+        select(func.sum(BillPayment.online_amount))
+        .join(Bill, Bill.id == BillPayment.bill_id)
+        .where(Bill.is_deleted == False, BillPayment.is_deleted == False, BillPayment.id.not_in(allocated))
+    )
+    receipts = select(func.sum(PartyReceipt.online_amount)).where(PartyReceipt.is_deleted == False)
     if start_iso:
-        stmt = stmt.where(BillPayment.received_at >= start_iso)
+        payments = payments.where(BillPayment.received_at >= start_iso)
+        receipts = receipts.where(PartyReceipt.received_at >= start_iso)
     if end_iso:
-        stmt = stmt.where(BillPayment.received_at <= end_iso)
-    rows = session.exec(stmt).all()
-    total = 0.0
-    for p in rows:
-        if int(getattr(p, "id", 0) or 0) in receipt_adjustment_payment_ids:
-            continue
-        total += float(getattr(p, "online_amount", 0) or 0)
-
-    receipt_stmt = select(PartyReceipt).where(PartyReceipt.is_deleted == False)  # noqa: E712
-    if start_iso:
-        receipt_stmt = receipt_stmt.where(PartyReceipt.received_at >= start_iso)
-    if end_iso:
-        receipt_stmt = receipt_stmt.where(PartyReceipt.received_at <= end_iso)
-    for receipt in session.exec(receipt_stmt).all():
-        total += float(getattr(receipt, "online_amount", 0) or 0)
-    return round(total, 2)
+        payments = payments.where(BillPayment.received_at <= end_iso)
+        receipts = receipts.where(PartyReceipt.received_at <= end_iso)
+    return round(float(session.exec(payments).one() or 0) + float(session.exec(receipts).one() or 0), 2)
 
 
 def _sum_purchase_online_out(session, *, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> float:
     stmt = (
-        select(PurchasePayment)
-        .where(PurchasePayment.is_deleted == False)  # noqa: E712
-        .where(PurchasePayment.is_writeoff == False)  # noqa: E712
+        select(func.sum(PurchasePayment.online_amount))
+        .outerjoin(Purchase, Purchase.id == PurchasePayment.purchase_id)
+        .where(PurchasePayment.is_deleted == False, PurchasePayment.is_writeoff == False)
+        .where((func.coalesce(PurchasePayment.purchase_id, 0) <= 0) | (Purchase.is_deleted == False))
     )
     if start_iso:
         stmt = stmt.where(PurchasePayment.paid_at >= start_iso)
     if end_iso:
         stmt = stmt.where(PurchasePayment.paid_at <= end_iso)
-    rows = session.exec(stmt).all()
-    total = 0.0
-    for payment in rows:
-        if int(getattr(payment, "purchase_id", 0) or 0) > 0:
-            purchase = session.get(Purchase, payment.purchase_id)
-            if not purchase or purchase.is_deleted:
-                continue
-        total += float(getattr(payment, "online_amount", 0) or 0)
-    return round(total, 2)
+    return round(float(session.exec(stmt).one() or 0), 2)
 
 
 def _sum_purchase_return_online(session, *, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> float:
@@ -179,25 +156,17 @@ def _sum_purchase_return_online(session, *, start_iso: Optional[str] = None, end
 
 def _sum_purchase_bank_charges(session, *, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> float:
     stmt = (
-        select(PurchasePayment)
-        .where(PurchasePayment.is_deleted == False)  # noqa: E712
-        .where(PurchasePayment.is_writeoff == False)  # noqa: E712
+        select(func.sum(PurchasePayment.txn_charges))
+        .outerjoin(Purchase, Purchase.id == PurchasePayment.purchase_id)
+        .where(PurchasePayment.is_deleted == False, PurchasePayment.is_writeoff == False)
+        .where((func.coalesce(PurchasePayment.purchase_id, 0) <= 0) | (Purchase.is_deleted == False))
+        .where(PurchasePayment.online_amount > 0)
     )
     if start_iso:
         stmt = stmt.where(PurchasePayment.paid_at >= start_iso)
     if end_iso:
         stmt = stmt.where(PurchasePayment.paid_at <= end_iso)
-    rows = session.exec(stmt).all()
-    total = 0.0
-    for payment in rows:
-        if int(getattr(payment, "purchase_id", 0) or 0) > 0:
-            purchase = session.get(Purchase, payment.purchase_id)
-            if not purchase or purchase.is_deleted:
-                continue
-        if float(getattr(payment, "online_amount", 0) or 0) <= 0:
-            continue
-        total += float(getattr(payment, "txn_charges", 0) or 0)
-    return round(total, 2)
+    return round(float(session.exec(stmt).one() or 0), 2)
 
 
 def _sum_return_online(session, *, start_iso: Optional[str] = None, end_iso: Optional[str] = None) -> float:
@@ -284,14 +253,17 @@ def _day_snapshot(session, date: str, *, include_entries: bool = False):
     anchor_ts = str(getattr(anchor, "created_at", "") or "") if anchor else None
     anchor_effective_start = f"{anchor_ts[:10]}T00:00:00" if anchor_ts and len(anchor_ts) >= 10 else None
 
-    opening_stmt = select(BankbookEntry).where(BankbookEntry.created_at <= prev_end)
+    signed_amount = case(
+        (func.upper(BankbookEntry.entry_type) == "OPENING", 0),
+        (func.upper(BankbookEntry.entry_type).in_(["RECEIPT", "LOAN_REPAYMENT"]), BankbookEntry.amount),
+        else_=-BankbookEntry.amount,
+    ) - func.coalesce(BankbookEntry.txn_charges, 0)
+    opening_stmt = select(func.sum(signed_amount)).where(BankbookEntry.created_at <= prev_end)
     if anchor_effective_start:
         opening_stmt = opening_stmt.where(BankbookEntry.created_at >= anchor_effective_start)
-    opening_rows = session.exec(opening_stmt).all()
-    opening_summary = _sum_rows(opening_rows)
     opening_balance = (
         anchor_amount
-        + opening_summary["net_change"]
+        + round(float(session.exec(opening_stmt).one() or 0), 2)
         + _sum_bill_online(session, start_iso=anchor_effective_start, end_iso=prev_end)
         + _sum_exchange_online_in(session, start_iso=anchor_effective_start, end_iso=prev_end)
         + _sum_purchase_return_online(session, start_iso=anchor_effective_start, end_iso=prev_end)

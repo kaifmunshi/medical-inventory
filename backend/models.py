@@ -292,6 +292,8 @@ class BillCreate(SQLModel):
 
 
 class BillItemOut(SQLModel):
+    stock: int = 0
+    category_id: Optional[int] = None
     item_id: int
     item_name: str
     category_name: Optional[str] = None
@@ -312,6 +314,7 @@ class BillItemOut(SQLModel):
 
 
 class BillOut(SQLModel):
+    customer_name: Optional[str] = None
     id: int
     bill_number: Optional[str] = None
     date_time: str
@@ -1034,6 +1037,7 @@ class PackOpenEvent(SQLModel, table=True):
 
 
 class PartyReceipt(SQLModel, table=True):
+    sales_return_id: Optional[int] = None
     id: Optional[int] = Field(default=None, primary_key=True)
     party_id: int = Field(index=True)
     received_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"), index=True)
@@ -1056,6 +1060,12 @@ class ReceiptBillAdjustment(SQLModel, table=True):
     bill_payment_id: Optional[int] = Field(default=None, index=True)
     adjusted_amount: float = 0.0
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"), index=True)
+
+
+class AdvanceRefundAllocation(SQLModel, table=True):
+    refund_id: int = Field(primary_key=True)
+    receipt_id: int = Field(primary_key=True, index=True)
+    amount: float
 
 
 class CustomerAdvanceRefund(SQLModel, table=True):
@@ -1605,6 +1615,7 @@ class CustomerAdvanceRefundCreate(SQLModel):
 
 
 class CustomerAdvanceRefundOut(SQLModel):
+    receipt_ids: List[int] = Field(default_factory=list)
     id: int
     receipt_id: int
     party_id: int
@@ -1645,6 +1656,7 @@ class ReceiptBillAdjustmentOut(SQLModel):
 
 
 class PartyReceiptOut(SQLModel):
+    sales_return_id: Optional[int] = None
     id: int
     party_id: int
     received_at: str

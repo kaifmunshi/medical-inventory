@@ -1,3 +1,6 @@
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
+import { toYMD } from '../../lib/date'
 import { useEffect, useMemo, useState } from 'react'
 import {
   Autocomplete,
@@ -49,6 +52,7 @@ import type { Category, Party, Product, Purchase, PurchaseItemPayload, PurchaseP
 import { PRODUCT_SEARCH_MIN_CHARS, PRODUCT_SEARCH_PROMPT } from '../../lib/constants'
 import { findSimilarNewProductCandidate, similarProductWarningMessage, type NewProductNameCandidate } from '../../lib/productSimilarity'
 import { useToast } from '../../components/ui/Toaster'
+import { LIVE_FINANCIAL_QUERY_OPTIONS } from '../../lib/financialQueries'
 
 type DraftItem = Omit<PurchaseItemPayload, 'rounding_adjustment'> & {
   rounding_adjustment?: number | string
@@ -304,7 +308,7 @@ export default function SupplierLedgerPage() {
   const toast = useToast()
   const queryClient = useQueryClient()
   const [params] = useSearchParams()
-  const today = new Date().toISOString().slice(0, 10)
+  const today = toYMD(new Date())
   const [partyId, setPartyId] = useState<number | null>(
     params.get('supplier_id') ? Number(params.get('supplier_id')) : null,
   )
@@ -375,6 +379,7 @@ export default function SupplierLedgerPage() {
     queryKey: ['supplier-ledger-purchases', partyId],
     queryFn: () => fetchPurchases({ party_id: Number(partyId), limit: 500 }),
     enabled: Boolean(partyId),
+    ...LIVE_FINANCIAL_QUERY_OPTIONS,
   })
 
   const supplierPaymentsQ = useQuery<PurchasePaymentBookRow[], Error>({
@@ -387,18 +392,21 @@ export default function SupplierLedgerPage() {
       limit: 2000,
     }),
     enabled: Boolean(partyId),
+    ...LIVE_FINANCIAL_QUERY_OPTIONS,
   })
 
   const ledgerQ = useQuery({
     queryKey: ['supplier-ledger-summary', partyId],
     queryFn: () => fetchSupplierLedgerSummary(Number(partyId)),
     enabled: Boolean(partyId),
+    ...LIVE_FINANCIAL_QUERY_OPTIONS,
   })
 
   const purchaseReturnsQ = useQuery({
     queryKey: ['supplier-ledger-purchase-returns', partyId],
     queryFn: () => fetchPurchaseReturns({ party_id: Number(partyId), include_deleted: true, limit: 1000 }),
     enabled: Boolean(partyId),
+    ...LIVE_FINANCIAL_QUERY_OPTIONS,
   })
 
   const categoriesQ = useQuery<Category[], Error>({
@@ -450,6 +458,7 @@ export default function SupplierLedgerPage() {
     (purchase) => outstandingOf(purchase) > 0.0001 || Object.prototype.hasOwnProperty.call(allocationDrafts, Number(purchase.id)),
   )
   const openPurchaseOutstanding = openPurchases.reduce((sum, purchase) => sum + outstandingOf(purchase), 0)
+  const financialsLoading = purchasesQ.isPending || supplierPaymentsQ.isPending || ledgerQ.isPending || purchaseReturnsQ.isPending
   const selectedPurchase = purchases.find((purchase) => Number(purchase.id) === Number(selectedPurchaseId)) || null
 
   useEffect(() => {
@@ -803,7 +812,7 @@ export default function SupplierLedgerPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-purchase-payments-day'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add payment'), 'error'),
   })
 
   const restorePaymentM = useMutation({
@@ -822,7 +831,7 @@ export default function SupplierLedgerPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-purchase-payments-day'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to restore payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to restore payment'), 'error'),
   })
 
   const updatePaymentM = useMutation({
@@ -843,7 +852,7 @@ export default function SupplierLedgerPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-purchase-payments-day'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update payment'), 'error'),
   })
 
   const deletePaymentM = useMutation({
@@ -864,7 +873,7 @@ export default function SupplierLedgerPage() {
       queryClient.invalidateQueries({ queryKey: ['bankbook-purchase-payments-day'] })
       queryClient.invalidateQueries({ queryKey: ['bankbook-all-purchase-payments'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to delete payment'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to delete payment'), 'error'),
   })
 
   const updateM = useMutation({
@@ -879,7 +888,7 @@ export default function SupplierLedgerPage() {
       queryClient.invalidateQueries({ queryKey: ['stock-card-product-ledger'] })
       queryClient.invalidateQueries({ queryKey: ['stock-card-batch-ledger'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update purchase'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update purchase'), 'error'),
   })
 
   const replaceItemsM = useMutation({
@@ -896,7 +905,7 @@ export default function SupplierLedgerPage() {
       queryClient.invalidateQueries({ queryKey: ['dash-inventory-stats'] })
       queryClient.invalidateQueries({ queryKey: ['dash-inventory'] })
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update purchase items'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to update purchase items'), 'error'),
   })
 
   const createCategoryM = useMutation({
@@ -912,7 +921,7 @@ export default function SupplierLedgerPage() {
       setCategoryTargetKey(null)
       setNewCategoryName('')
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add category'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add category'), 'error'),
   })
 
   const createBrandM = useMutation({
@@ -928,7 +937,7 @@ export default function SupplierLedgerPage() {
       setBrandTargetKey(null)
       setNewBrandName('')
     },
-    onError: (err: any) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add brand'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to add brand'), 'error'),
   })
 
   function openPaymentDialog(purchase?: Purchase | null) {
@@ -1337,7 +1346,8 @@ export default function SupplierLedgerPage() {
     try {
       const ok = await confirmNewProductNames(cleaned)
       if (!ok) return
-    } catch (err: any) {
+    } catch (caught) {
+      const err = requestError(caught)
       toast.push(String(err?.response?.data?.detail || err?.message || 'Could not check similar products'), 'error')
       return
     }
@@ -1806,9 +1816,9 @@ export default function SupplierLedgerPage() {
             {totals.totalWriteoffReversed > 0 && <Chip label={`Write-off Reversed: Rs ${money(totals.totalWriteoffReversed)}`} variant="outlined" />}
             <Chip label={`Write-off: Rs ${money(totals.totalWriteoff)}`} variant="outlined" />
             <Chip label={`Open Bills: ${openPurchases.length}`} color={openPurchases.length > 0 ? 'warning' : 'success'} variant="outlined" />
-            <Chip label={`Open Amount: Rs ${money(openPurchaseOutstanding)}`} color={openPurchaseOutstanding > 0 ? 'warning' : 'success'} variant="outlined" />
+            <Chip label={financialsLoading ? 'Open Amount: Loading…' : `Open Amount: Rs ${money(openPurchaseOutstanding)}`} color={openPurchaseOutstanding > 0 ? 'warning' : 'success'} variant="outlined" />
             <Chip label={`Supplier Credit: Rs ${money(ledgerQ.data?.supplier_credit || 0)}`} color={Number(ledgerQ.data?.supplier_credit || 0) > 0 ? 'info' : 'default'} variant="outlined" />
-            <Chip label={`Closing: Rs ${money(totals.closingBalance)}`} color="primary" />
+            <Chip label={financialsLoading ? 'Closing: Loading…' : `Closing: Rs ${money(totals.closingBalance)}`} color="primary" />
           </Stack>
         </Paper>
       )}

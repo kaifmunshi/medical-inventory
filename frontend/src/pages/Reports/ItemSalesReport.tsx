@@ -68,7 +68,7 @@ export default function ItemSalesReport(props: {
         offset: pageParam,
       })
     },
-    getNextPageParam: (lastPage: any) => lastPage?.next_offset ?? undefined,
+    getNextPageParam: (lastPage) => lastPage?.next_offset ?? undefined,
   })
 
   const rows: ItemSalesRow[] = useMemo(() => {

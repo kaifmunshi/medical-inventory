@@ -12,6 +12,10 @@ export interface PartyPayload {
   opening_balance_type?: 'DR' | 'CR'
 }
 
+export async function fetchLedgerDirectory() {
+  return (await api.get<Party[]>('/parties/customer-ledger-directory')).data
+}
+
 export async function fetchParties(params?: {
   q?: string
   party_group?: 'SUNDRY_DEBTOR' | 'SUNDRY_CREDITOR'
@@ -107,7 +111,7 @@ export async function applyPartyReceipt(
   return res.data
 }
 
-export async function refundPartyAdvance(partyId: number, receiptId: number, payload: {
+export async function refundPartyAdvance(partyId: number, receiptId: number | 'all', payload: {
   book: 'CASH' | 'BANK' | 'SPLIT'
   amount: number
   cash_amount?: number
@@ -116,7 +120,7 @@ export async function refundPartyAdvance(partyId: number, receiptId: number, pay
   note?: string
   bank_mode?: 'UPI' | 'NEFT' | 'RTGS' | 'IMPS'
 }) {
-  const res = await api.post(`/parties/${partyId}/receipts/${receiptId}/refund`, payload)
+  const res = await api.post(receiptId === 'all' ? `/parties/${partyId}/advance-refunds/all` : `/parties/${partyId}/receipts/${receiptId}/refund`, payload)
   return res.data
 }
 

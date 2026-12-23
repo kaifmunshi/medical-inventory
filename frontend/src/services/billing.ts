@@ -61,6 +61,8 @@ export async function mapBillCustomer(id: number, payload: { customer_id?: numbe
 
 // ---------- Read single Bill (response) ----------
 export interface BillItem {
+  stock?: number
+  category_id?: number | null
   item_id: number
   item_name: string
   category_name?: string | null
@@ -81,6 +83,7 @@ export interface BillItem {
 }
 
 export interface Bill {
+  customer_name?: string | null
   id: number
   bill_number?: string | null
   date_time: string
@@ -110,7 +113,7 @@ export interface Bill {
 }
 
 export async function getBill(id: number | string) {
-  const { data } = await api.get<Bill>(`/billing/${id}/`)
+  const { data } = await api.get<Bill>(`/billing/${id}/`, { params: typeof id === 'number' ? { by_id: true } : undefined })
   return data
 }
 
@@ -232,10 +235,14 @@ export async function editBillPayment(billId: number, paymentId: number, payload
 export async function listPayments(params: {
   from_date?: string
   to_date?: string
+  bill_ids?: number[]
   limit?: number
   offset?: number
 }) {
-  const { data } = await api.get<BillPaymentRow[]>(`/billing/payments`, { params })
+  const { bill_ids, ...rest } = params
+  const { data } = await api.get<BillPaymentRow[]>(`/billing/payments`, {
+    params: { ...rest, bill_ids: bill_ids?.join(',') },
+  })
   return data
 }
 

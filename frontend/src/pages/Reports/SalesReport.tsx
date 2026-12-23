@@ -1,3 +1,4 @@
+import { requestError } from '../../lib/requestError'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Box,
@@ -19,7 +20,7 @@ import { useToast } from '../../components/ui/Toaster'
 import type { Customer } from '../../lib/types'
 
 import { listBillsPaged, getBill, getSalesAggregate } from '../../services/billing'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
 
 type ViewMode = 'details' | 'aggregate'
@@ -167,8 +168,7 @@ export default function SalesReport(props: {
   // Detail dialog
   const [open, setOpen] = useState(false)
   const [detail, setDetail] = useState<any | null>(null)
-  const [editOpen, setEditOpen] = useState(false)
-  const [editBill, setEditBill] = useState<any | null>(null)
+  const openBillEditor = useEditBill()
   const lastFocusedBillRef = useRef<number | null>(null)
   const detailCustomer = useMemo(
     () => parseCustomerFromNotes(String(detail?.notes || '')),
@@ -191,7 +191,7 @@ export default function SalesReport(props: {
         offset: pageParam,
       })
     },
-    getNextPageParam: (lastPage: any) => lastPage?.next_offset ?? undefined,
+    getNextPageParam: (lastPage) => lastPage?.next_offset ?? undefined,
   })
 
   // SALES AGGREGATE
@@ -273,13 +273,7 @@ export default function SalesReport(props: {
   function openEdit(row: any) {
     const b = row?.raw || detail
     if (!b?.id) return
-    setEditBill(b)
-    setEditOpen(true)
-  }
-
-  async function handleEditSaved(updated: any) {
-    await qSales.refetch()
-    if (detail?.id === updated?.id) setDetail(updated)
+    openBillEditor(b.id)
   }
 
   useEffect(() => {
@@ -299,7 +293,8 @@ export default function SalesReport(props: {
       try {
         const bill = await getBill(billId)
         if (active) setDetail(bill)
-      } catch (err: any) {
+      } catch (caught) {
+        const err = requestError(caught)
         if (!active) return
         setOpen(false)
         setDetail(null)
@@ -360,7 +355,7 @@ export default function SalesReport(props: {
         'Payment Mode',
       ]
 
-      const body = detailRows.map((r: any) => [
+      const body = detailRows.map((r) => [
         r.billNumber,
         r.date,
         r.itemsCount,
@@ -483,7 +478,7 @@ export default function SalesReport(props: {
                 </tr>
               </thead>
               <tbody>
-                {detailRows.map((r: any) => (
+                {detailRows.map((r) => (
                   <tr
                     key={`b-${r.id}`}
                     onDoubleClick={() => openEdit(r)}
@@ -689,12 +684,6 @@ export default function SalesReport(props: {
         </DialogContent>
       </Dialog>
 
-      <BillEditDialog
-        open={editOpen}
-        bill={editBill}
-        onClose={() => setEditOpen(false)}
-        onSaved={handleEditSaved}
-      />
     </>
   )
 }

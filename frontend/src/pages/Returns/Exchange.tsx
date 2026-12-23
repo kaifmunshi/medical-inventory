@@ -1,3 +1,5 @@
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 // src/pages/Returns/Exchange.tsx
 import { useEffect, useMemo, useState } from 'react'
 import { Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, Paper, Stack, TextField, Typography, IconButton, MenuItem } from '@mui/material'
@@ -160,12 +162,12 @@ export default function Exchange() {
       ])
       const sourceBill = Array.isArray(source) ? source[0] : source
       if (!sourceBill) throw new Error('Source bill could not be loaded')
-      const remainingByItem = new Map((summary || []).map((item: any) => [Number(item.item_id), Number(item.remaining || 0)]))
+      const remainingByItem = new Map((summary || []).map((item) => [Number(item.item_id), Number(item.remaining || 0)]))
       const currentQtyByItem = new Map((details.return?.items || []).map((item: any) => [Number(item.item_id), Number(item.quantity || 0)]))
       const currentReturnByItem = new Map((details.return?.items || []).map((item: any) => [Number(item.item_id), item]))
       setBill(sourceBill)
       setQuery(String(row.source_bill_id || ''))
-      setRet((summary || []).map((item: any) => {
+      setRet((summary || []).map((item) => {
         const current: any = currentReturnByItem.get(Number(item.item_id))
         return {
           item_id: Number(item.item_id), name: item.item_name, brand: item.brand || null,
@@ -210,7 +212,8 @@ export default function Exchange() {
       }
       setEditExchange(row)
       window.scrollTo({ top: 0, behavior: 'smooth' })
-    } catch (error: any) {
+    } catch (caught) {
+      const error = requestError(caught)
       toast.push(String(error?.response?.data?.detail || error?.message || 'Could not load exchange products'), 'error')
       setEditExchange(null)
     } finally {
@@ -249,7 +252,7 @@ export default function Exchange() {
       // dashboard totals, stock cards and reports. Refresh any mounted view.
       queryClient.invalidateQueries()
     },
-    onError: (error: any) => toast.push(String(error?.response?.data?.detail || error?.message || 'Exchange update failed'), 'error'),
+    onError: (error: RequestError) => toast.push(String(error?.response?.data?.detail || error?.message || 'Exchange update failed'), 'error'),
   })
 
   const undoMutation = useMutation({
@@ -265,7 +268,7 @@ export default function Exchange() {
       queryClient.invalidateQueries({ queryKey: ['lots'] })
       queryClient.invalidateQueries()
     },
-    onError: (error: any) => toast.push(String(error?.response?.data?.detail || error?.message || 'Exchange could not be undone'), 'error'),
+    onError: (error: RequestError) => toast.push(String(error?.response?.data?.detail || error?.message || 'Exchange could not be undone'), 'error'),
   })
 
   const clamp = (v:number, lo:number, hi:number) => Math.max(lo, Math.min(v, hi))
@@ -305,10 +308,10 @@ export default function Exchange() {
     try {
       const summary = await getReturnSummary(Number(data.id))
       summaryById = Object.fromEntries(
-        (summary || []).map((s: any) => [Number(s.item_id), s])
+        (summary || []).map((s) => [Number(s.item_id), s])
       )
       remById = Object.fromEntries(
-        (summary || []).map((s: any) => [Number(s.item_id), Number(s.remaining)])
+        (summary || []).map((s) => [Number(s.item_id), Number(s.remaining)])
       )
     } catch (e) {
       console.error('getReturnSummary failed (Exchange)', e)
@@ -553,7 +556,7 @@ export default function Exchange() {
       queryClient.invalidateQueries({ queryKey: ['exchange-history'] })
       queryClient.invalidateQueries()
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const d = err?.response?.data
       let msg = err?.message || 'Failed to create exchange'
 
@@ -1130,7 +1133,7 @@ export default function Exchange() {
         reservedByItemId={reservedReplacementStock}
         additionalItems={editExchange ? releasedExchangeItems : []}
         stockAdjustmentsByItemId={editExchange ? releasedQtyByItemId : {}}
-        onPick={(it: any) => {
+        onPick={(it) => {
           setAdd((prev) => {
             const idx = prev.findIndex((p) => p.item_id === it.id)
             const mrp = Number(it.mrp) || 0
@@ -1147,7 +1150,7 @@ export default function Exchange() {
       <BillPickerDialog
         open={billPickerOpen}
         onClose={() => setBillPickerOpen(false)}
-        onPick={(b: any) => {
+        onPick={(b) => {
           setBillPickerOpen(false)
           setQuery(String(b.id))
           setTimeout(() => load(), 0)

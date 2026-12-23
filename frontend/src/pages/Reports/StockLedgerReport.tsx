@@ -1,3 +1,5 @@
+import { buildGroupKey } from '../../lib/inventoryIdentity'
+import type { RequestError } from '../../lib/requestError'
 // frontend/src/pages/Reports/StockLedgerReport.tsx
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -92,16 +94,12 @@ function reasonLabel(reason: string, refType?: string | null) {
   return labels[key] || key || '-'
 }
 
-function groupKey(it: any) {
-  const name = String(it?.name ?? '').trim().toLowerCase()
-  const brand = String(it?.brand ?? '').trim().toLowerCase()
-  return `${name}__${brand}`
-}
-
 type GroupRow = {
   key: string
   name: string
   brand: string
+  categoryId: number
+  categoryName: string
   totalStock: number
   count: number // ✅ only non-zero batches count
   batches: any[] // ✅ all batches
@@ -115,6 +113,7 @@ export default function StockLedgerReport(props: {
   initialSearch?: string
   initialReason?: string
   focusName?: string
+  focusCategory?: number
   focusBrand?: string
   autoOpenLedger?: boolean
   autoOpenReconcile?: boolean
@@ -128,6 +127,7 @@ export default function StockLedgerReport(props: {
     initialSearch,
     initialReason,
     focusName,
+    focusCategory,
     focusBrand,
     autoOpenLedger,
     autoOpenReconcile,
@@ -185,9 +185,9 @@ export default function StockLedgerReport(props: {
     queryKey: ['rpt-stock-items-page', debouncedItemSearch],
     initialPageParam: 0,
     queryFn: async ({ pageParam }) => {
-      return await listItemsPage(debouncedItemSearch, LIMIT, pageParam)
+      return await listItemsPage(debouncedItemSearch, LIMIT, pageParam, undefined, { grouped: true })
     },
-    getNextPageParam: (lastPage: any) => lastPage?.next_offset ?? undefined,
+    getNextPageParam: (lastPage) => lastPage?.next_offset ?? undefined,
   })
 
   const itemRows = useMemo(() => {
@@ -197,12 +197,12 @@ export default function StockLedgerReport(props: {
     return rows
   }, [qItems.data])
 
-  // ✅ Group items by (name+brand)
+  // ✅ Group items by (name+brand+category)
   const groupedAll = useMemo<GroupRow[]>(() => {
     const map = new Map<string, GroupRow>()
 
     for (const it of itemRows) {
-      const key = groupKey(it)
+      const key = buildGroupKey(it)
       const name = String(it?.name ?? '')
       const brand = String(it?.brand ?? '')
       const stock = Number(it?.stock ?? 0)
@@ -214,6 +214,8 @@ export default function StockLedgerReport(props: {
           key,
           name,
           brand,
+          categoryId: it.category_id ?? 0,
+          categoryName: it.category_name || '-',
           totalStock: stock,
           count: stock > 0 ? 1 : 0,
           batches: [it],
@@ -275,6 +277,7 @@ export default function StockLedgerReport(props: {
     const focusBrandKey = String(focusBrand || '').trim().toLowerCase()
     const match = groupedAll.find(
       (group) =>
+        (focusCategory == null || group.categoryId === focusCategory) &&
         group.name.trim().toLowerCase() === focusNameKey &&
         group.brand.trim().toLowerCase() === focusBrandKey,
     )
@@ -284,7 +287,7 @@ export default function StockLedgerReport(props: {
     autoOpenedLedgerKeyRef.current = match.key
     setPickedGroup((prev) => (prev?.key === match.key ? prev : match))
     setLedgerOpen(true)
-  }, [autoOpenLedger, focusBrand, focusName, groupedAll])
+  }, [autoOpenLedger, focusCategory, focusBrand, focusName, groupedAll])
 
   // ✅ Ledger query (GROUP)
   const qLedger = useInfiniteQuery({
@@ -295,6 +298,7 @@ export default function StockLedgerReport(props: {
       if (!pickedGroup) throw new Error('No group')
       return await getGroupLedger({
         name: pickedGroup.name,
+        category_id: pickedGroup.categoryId,
         brand: pickedGroup.brand ?? '',
         from_date: from,
         to_date: to,
@@ -303,7 +307,7 @@ export default function StockLedgerReport(props: {
         offset: pageParam,
       })
     },
-    getNextPageParam: (lastPage: any) => lastPage?.next_offset ?? undefined,
+    getNextPageParam: (lastPage) => lastPage?.next_offset ?? undefined,
   })
 
   const ledgerRaw = useMemo(() => {
@@ -366,7 +370,7 @@ export default function StockLedgerReport(props: {
       queryClient.invalidateQueries({ queryKey: ['inventory-items'] })
       queryClient.invalidateQueries({ queryKey: ['inventory-ledger-group'] })
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       toast.push(String(err?.response?.data?.detail || err?.message || 'Failed to apply reconciliation'), 'error')
     },
   })
@@ -462,7 +466,7 @@ export default function StockLedgerReport(props: {
         'After',
         'Note',
       ]
-      const body = detailRows.map((r: any) => [
+      const body = detailRows.map((r) => [
         String(r.id),
         String(r.ts),
         String(r.delta),
@@ -585,7 +589,7 @@ export default function StockLedgerReport(props: {
               {pickedGroup?.name ?? 'Ledger'}
             </Typography>
             <Typography variant="body2" color="text.secondary" noWrap>
-              Brand: {pickedGroup?.brand || '-'} • Batches: {pickedGroup?.count ?? 0}
+              Brand: {pickedGroup?.brand || '-'} • Category: {pickedGroup?.categoryName} • Batches: {pickedGroup?.count ?? 0}
             </Typography>
           </Box>
 
@@ -668,7 +672,7 @@ export default function StockLedgerReport(props: {
                   </td>
                 </tr>
               ) : (
-                detailRows.map((r: any) => (
+                detailRows.map((r) => (
                   <tr key={`m-${r.id}`}>
                     <td>{r.id}</td>
                     <td>{r.ts}</td>
@@ -1041,7 +1045,7 @@ export default function StockLedgerReport(props: {
                           {g.name}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" noWrap>
-                          Brand: {g.brand || '-'} • Earliest exp: {g.earliestExpiry ? formatExpiry(g.earliestExpiry) : '-'}
+                          Brand: {g.brand || '-'} • Category: {g.categoryName} • Earliest exp: {g.earliestExpiry ? formatExpiry(g.earliestExpiry) : '-'}
                         </Typography>
                       </Stack>
 

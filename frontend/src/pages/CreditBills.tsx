@@ -143,9 +143,10 @@ function previousFinancialYear(years: FinancialYear[], activeYear: FinancialYear
 }
 
 const CREDIT_BILLS_CACHE_OPTIONS = {
-  staleTime: 5 * 60 * 1000,
+  staleTime: 0,
   gcTime: 30 * 60 * 1000,
-  refetchOnMount: false,
+  refetchOnMount: 'always',
+  refetchOnWindowFocus: true,
 } as const
 
 // ✅ small colored status chip

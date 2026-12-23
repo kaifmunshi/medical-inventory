@@ -3,10 +3,11 @@ from math import isfinite
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from sqlalchemy import or_, func
+from sqlalchemy import or_, func, literal, union_all
 from pydantic import BaseModel
 from sqlmodel import select
 
+from backend.advance_refunds import refunded_amount, refunded_by_receipt
 from backend.db import get_session
 from backend.accounting import ensure_party_ledger, sync_bill_related_vouchers
 from backend.inventory_lot_sync import item_stock_meta
@@ -249,7 +250,7 @@ def _active_receipt_adjusted_amount(session, receipt: PartyReceipt) -> float:
 def _active_receipt_refunded_amount(session, receipt: PartyReceipt) -> float:
     if not receipt or not receipt.id:
         return 0.0
-    return _round2(sum(float(row.amount or 0) for row in session.exec(select(CustomerAdvanceRefund).where(CustomerAdvanceRefund.receipt_id == int(receipt.id), CustomerAdvanceRefund.is_deleted == False)).all()))  # noqa: E712
+    return refunded_amount(session, receipt.id)
 
 
 def _customer_account_balance_out(session, customer: Customer) -> CustomerOut:
@@ -289,6 +290,10 @@ def _customer_account_balance_out(session, customer: Customer) -> CustomerOut:
         )
     opening = _signed_opening_balance(party)
     closing = _round2(opening + outstanding - advance)
+    return _balance_output(customer, party_id, opening, outstanding, advance, closing)
+
+
+def _balance_output(customer, party_id, opening, outstanding, advance, closing):
     return CustomerOut(
         id=int(customer.id or 0),
         name=customer.name,
@@ -482,6 +487,56 @@ def create_customer(payload: CustomerCreate) -> CustomerOut:
         return _customer_account_balance_out(session, row)
 
 
+def _customer_page(session, customers):
+    if not customers:
+        return []
+    parties = session.exec(select(Party).where(
+        Party.party_group == "SUNDRY_DEBTOR",
+        or_(Party.legacy_customer_id.in_([c.id for c in customers]),
+            func.lower(func.trim(Party.name)).in_([_normalize_name(c.name).lower() for c in customers])),
+    ).order_by(Party.id)).all()
+    by_customer, by_name = {}, {}
+    for party in parties:
+        by_customer.setdefault(party.legacy_customer_id, party)
+        by_name.setdefault(party.name.strip().lower(), party)
+    matches = {}
+    queries = []
+    for customer in customers:
+        party = by_customer.get(customer.id) or by_name.get(_normalize_name(customer.name).lower())
+        matches[customer.id] = party
+        conditions = [Bill.customer_id == customer.id,
+                      Bill.customer_id.is_(None) & Bill.party_id.is_(None) & _customer_note_conditions(customer)]
+        if party:
+            conditions.append(Bill.party_id == party.id)
+        due = func.max(0, func.coalesce(Bill.total_amount, 0) - func.coalesce(Bill.paid_amount, 0)
+                       - func.coalesce(Bill.writeoff_amount, 0))
+        queries.append(select(literal(customer.id), func.sum(due)).where(
+            Bill.is_deleted == False, or_(*conditions)))
+    totals = {cid: _round2(value or 0) for cid, value in session.execute(union_all(*queries))}
+    # Aggregate allocations and refunds separately to avoid multiplying rows.
+    active = select(PartyReceipt.id).where(
+        PartyReceipt.party_id.in_([p.id for p in parties]), PartyReceipt.is_deleted == False)
+    adj = ReceiptBillAdjustment
+    adjusted = dict(session.exec(select(adj.receipt_id, func.sum(adj.adjusted_amount))
+        .outerjoin(BillPayment, BillPayment.id == adj.bill_payment_id)
+        .where(adj.receipt_id.in_(active), BillPayment.is_deleted.is_not(True))
+        .group_by(adj.receipt_id)).all())
+    refunded = refunded_by_receipt(session, active)
+    advances = {}
+    for receipt in session.exec(select(PartyReceipt).where(PartyReceipt.id.in_(active))):
+        remaining = (receipt.total_amount or 0) - _round2(adjusted.get(receipt.id)) - _round2(refunded.get(receipt.id))
+        advances[receipt.party_id] = advances.get(receipt.party_id, 0) + max(0, remaining)
+    result = []
+    for customer in customers:
+        party = matches[customer.id]
+        pid = party.id if party else None
+        opening = _signed_opening_balance(party)
+        due = totals[customer.id]
+        advance = _round2(advances.get(pid))
+        result.append(_balance_output(customer, pid, opening, due, advance, _round2(opening + due - advance)))
+    return result
+
+
 @router.get("/", response_model=List[CustomerOut])
 def list_customers(
     q: Optional[str] = Query(None, description="Search name/phone/address"),
@@ -514,7 +569,7 @@ def list_customers(
             .limit(limit)
         )
         rows = session.exec(stmt).all()
-        return [_customer_account_balance_out(session, row) for row in rows]
+        return [out for i in range(0, len(rows), 50) for out in _customer_page(session, rows[i:i + 50])]
 
 
 @router.patch("/{customer_id}", response_model=CustomerOut)

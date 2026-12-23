@@ -1,3 +1,5 @@
+import DatabaseHealth from '../components/DatabaseHealth'
+import type { RequestError } from '../lib/requestError'
 import { useMemo, useState } from 'react'
 import {
   Alert,
@@ -116,7 +118,7 @@ export default function Settings() {
       setCreateYearStart(currentStartYear + 1)
       setCreateYearActive(true)
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to create financial year'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to create financial year'), 'error'),
   })
 
   const updateYearM = useMutation({
@@ -126,7 +128,7 @@ export default function Settings() {
       toast.push('Financial year updated', 'success')
       queryClient.invalidateQueries({ queryKey: ['settings-financial-years'] })
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to update financial year'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to update financial year'), 'error'),
   })
 
   const createUserM = useMutation({
@@ -136,7 +138,7 @@ export default function Settings() {
       queryClient.invalidateQueries({ queryKey: ['settings-users'] })
       closeUserDialog()
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to create user'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to create user'), 'error'),
   })
 
   const updateUserM = useMutation({
@@ -152,7 +154,7 @@ export default function Settings() {
       queryClient.invalidateQueries({ queryKey: ['settings-users'] })
       closeUserDialog()
     },
-    onError: (err: any) => toast.push(String(err?.message || 'Failed to update user'), 'error'),
+    onError: (err: RequestError) => toast.push(String(err?.message || 'Failed to update user'), 'error'),
   })
 
   function openCreateUser() {
@@ -296,6 +298,7 @@ export default function Settings() {
           </Stack>
         </Stack>
       </Paper>
+      <DatabaseHealth />
 
       <Paper sx={{ p: { xs: 1.5, md: 1.75 } }}>
         <Stack direction={{ xs: 'column', md: 'row' }} justifyContent="space-between" gap={1.5} sx={{ mb: 1.25 }}>

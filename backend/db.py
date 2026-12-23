@@ -1,42 +1,22 @@
 from contextlib import contextmanager
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
-import sys
 from sqlmodel import create_engine, Session, SQLModel
 from sqlalchemy import event, text
+from backend.db_health import check_database
+from backend.relationships import install_relationship_guards
 
-BASE_DIR = Path(__file__).resolve().parent.parent   # project root (medical-inventory/)
+from backend.db_path import BASE_DIR, resolve_db_file
 
+DB_FILE = resolve_db_file()
+STARTUP_HEALTH = check_database(DB_FILE)
+if STARTUP_HEALTH["status"] not in {"ok", "missing"}:
+    print("Local database check:", STARTUP_HEALTH, flush=True)
 
-def _resolve_db_file() -> Path:
-    env_value = (
-        os.environ.get("MEDICAL_SHOP_DB_PATH")
-        or os.environ.get("MEDICAL_INVENTORY_DB_PATH")
-        or os.environ.get("DB_FILE")
-    )
-    if env_value:
-        return Path(env_value).expanduser().resolve()
-
-    candidates = [
-        Path.cwd() / "medical_shop.db",
-        Path(sys.argv[0]).resolve().parent / "medical_shop.db" if sys.argv and sys.argv[0] else None,
-        Path(sys.executable).resolve().parent / "medical_shop.db" if sys.executable else None,
-        BASE_DIR / "medical_shop.db",
-    ]
-
-    for candidate in candidates:
-        if candidate and candidate.exists():
-            return candidate
-
-    return BASE_DIR / "medical_shop.db"
-
-
-DB_FILE = _resolve_db_file()
 DB_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 engine = create_engine(
@@ -50,6 +30,7 @@ engine = create_engine(
 def _configure_sqlite_connection(dbapi_connection, _connection_record):
     cursor = dbapi_connection.cursor()
     try:
+        cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.execute("PRAGMA busy_timeout=5000")
@@ -874,7 +855,8 @@ def auto_repair_credit_return_bill_lines() -> tuple[int, str | None]:
         credit_returns_by_bill: dict[int, list[sqlite3.Row]] = {}
         for row in conn.execute(
             'SELECT id, source_bill_id, subtotal_return FROM "return" '
-            'WHERE source_bill_id IS NOT NULL AND COALESCE(refund_cash, 0) = 0 AND COALESCE(refund_online, 0) = 0'
+            "WHERE source_bill_id IS NOT NULL AND COALESCE(refund_mode, '') != 'customer_credit' "
+            'AND COALESCE(refund_cash, 0) = 0 AND COALESCE(refund_online, 0) = 0'
         ).fetchall():
             if int(row["id"]) in exchange_return_ids:
                 continue
@@ -3340,6 +3322,9 @@ def migrate_db():
         pr_cols = {c[1] for c in session.exec(text("PRAGMA table_info(partyreceipt)")).all()}
         if "credit_amount" not in pr_cols:
             session.exec(text("ALTER TABLE partyreceipt ADD COLUMN credit_amount REAL NOT NULL DEFAULT 0"))
+        if "sales_return_id" not in pr_cols:
+            session.exec(text("ALTER TABLE partyreceipt ADD COLUMN sales_return_id INTEGER"))
+        session.exec(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_partyreceipt_sales_return ON partyreceipt (sales_return_id)"))
         if "exchange_id" not in pr_cols:
             session.exec(text("ALTER TABLE partyreceipt ADD COLUMN exchange_id INTEGER"))
         session.exec(text("""
@@ -4443,6 +4428,8 @@ from backend import models as _models  # noqa: F401,E402
 
 SQLModel.metadata.create_all(engine)
 migrate_db()
+with engine.begin() as connection:
+    install_relationship_guards(connection)
 
 @contextmanager
 def get_session():

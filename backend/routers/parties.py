@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from sqlalchemy import func, or_, text
 from sqlmodel import select
 
+from backend.advance_refunds import refunded_amount, refunded_by_receipt
 from backend.accounting import ensure_party_ledger, mark_voucher_deleted, post_customer_advance_refund_voucher, post_loan_adjustment_voucher, post_party_receipt_voucher
 from backend.controls import assert_financial_year_unlocked, log_audit
 from backend.db import get_session
@@ -14,6 +15,7 @@ from backend.models import (
     BankbookEntry,
     CashbookEntry,
     Customer,
+    AdvanceRefundAllocation,
     CustomerAdvanceRefund,
     CustomerAdvanceRefundCreate,
     CustomerAdvanceRefundOut,
@@ -23,7 +25,6 @@ from backend.models import (
     ExchangeRecord,
     Item,
     LoanAdjustment,
-    LoanOpening,
     OpenBillOut,
     Party,
     PartyCreate,
@@ -95,11 +96,11 @@ def _customer_note_matches_expr(name: str):
 
 def _bill_matches_party_expr(party: Party, customer_name: str):
     matches = [
-        _customer_note_matches_expr(customer_name),
+        (Bill.party_id.is_(None) & Bill.customer_id.is_(None) & _customer_note_matches_expr(customer_name)),
         Bill.party_id == int(party.id or 0),
     ]
     if party.legacy_customer_id is not None:
-        matches.append(Bill.customer_id == int(party.legacy_customer_id))
+        matches.append(Bill.party_id.is_(None) & (Bill.customer_id == int(party.legacy_customer_id)))
     return or_(*matches)
 
 
@@ -260,7 +261,7 @@ def _active_receipt_adjustments(session, receipt_id: int) -> List[ReceiptBillAdj
 
 def _sync_party_receipt_unallocated(session, receipt: PartyReceipt) -> None:
     adjusted = _round2(sum(_as_float(row.adjusted_amount) for row in _active_receipt_adjustments(session, int(receipt.id or 0))))
-    refunded = _round2(sum(_as_float(row.amount) for row in session.exec(select(CustomerAdvanceRefund).where(CustomerAdvanceRefund.receipt_id == int(receipt.id or 0), CustomerAdvanceRefund.is_deleted == False)).all()))  # noqa: E712
+    refunded = refunded_amount(session, receipt.id)
     receipt.unallocated_amount = _round2(max(0.0, _as_float(receipt.total_amount) - adjusted - refunded))
     session.add(receipt)
 
@@ -270,13 +271,6 @@ def _party_net_advance(session, party: Party) -> float:
     outstanding = 0.0
     for bill in session.exec(select(Bill).where(Bill.is_deleted == False).where(_bill_matches_party_expr(party, customer_name))).all():  # noqa: E712
         outstanding += max(0.0, _as_float(bill.total_amount) - _as_float(bill.paid_amount) - _as_float(getattr(bill, "writeoff_amount", 0)))
-    from backend.routers.loans import _account
-    loan_outstanding = 0.0
-    for model, book in ((CashbookEntry, "CASH"), (BankbookEntry, "BANK")):
-        loans = session.exec(select(model).where(model.entry_type == "LOAN", model.party_id == int(party.id))).all()
-        loan_outstanding += sum(_as_float(_account(session, loan, book).outstanding_amount) for loan in loans)
-    opening_loans = session.exec(select(LoanOpening).where(LoanOpening.party_id == int(party.id), LoanOpening.is_deleted == False)).all()  # noqa: E712
-    loan_outstanding += sum(_as_float(_account(session, loan, "OPENING").outstanding_amount) for loan in opening_loans)
     advances = 0.0
     for row in session.exec(select(PartyReceipt).where(PartyReceipt.party_id == int(party.id), PartyReceipt.is_deleted == False)).all():  # noqa: E712
         _sync_party_receipt_unallocated(session, row)
@@ -284,7 +278,7 @@ def _party_net_advance(session, party: Party) -> float:
     opening = _as_float(party.opening_balance)
     if str(party.opening_balance_type or "DR").upper() == "CR":
         opening = -opening
-    return _round2(max(0.0, advances - opening - outstanding - loan_outstanding))
+    return _round2(max(0.0, advances - opening - outstanding))
 
 
 def _receipt_remaining_channels(session, receipt: PartyReceipt) -> tuple[float, float]:
@@ -399,12 +393,25 @@ def _party_receipt_outs(session, receipts: List[PartyReceipt]) -> List[PartyRece
         include_deleted_for_receipts=deleted_receipt_ids,
     )
     out: List[PartyReceiptOut] = []
+    totals = refunded_by_receipt(session, receipt_ids)
+    payouts = session.exec(select(CustomerAdvanceRefund).where(
+        CustomerAdvanceRefund.receipt_id.in_(receipt_ids)
+    ).order_by(CustomerAdvanceRefund.refunded_at.desc(), CustomerAdvanceRefund.id.desc())).all()
+    sources = {}
+    for share in session.exec(select(AdvanceRefundAllocation).where(
+        AdvanceRefundAllocation.refund_id.in_([row.id for row in payouts])
+    ).order_by(AdvanceRefundAllocation.receipt_id)):
+        sources.setdefault(share.refund_id, []).append(share.receipt_id)
+    history = {}
+    for row in payouts:
+        history.setdefault(row.receipt_id, []).append(CustomerAdvanceRefundOut(
+            **row.model_dump(), receipt_ids=sources.get(row.id, [row.receipt_id])
+        ))
     for receipt in receipts:
         data = receipt.model_dump()
         data["adjustments"] = adjustments_by_receipt.get(int(receipt.id or 0), [])
-        refunds = session.exec(select(CustomerAdvanceRefund).where(CustomerAdvanceRefund.receipt_id == int(receipt.id or 0)).order_by(CustomerAdvanceRefund.refunded_at.desc(), CustomerAdvanceRefund.id.desc())).all()
-        data["refunds"] = [CustomerAdvanceRefundOut(**row.model_dump()) for row in refunds]
-        data["refunded_amount"] = _round2(sum(_as_float(row.amount) for row in refunds if not row.is_deleted))
+        data["refunds"] = history.get(receipt.id, [])
+        data["refunded_amount"] = _round2(totals.get(receipt.id, 0))
         out.append(PartyReceiptOut(**data))
     return out
 
@@ -417,23 +424,22 @@ def _sync_customer_debtor_parties(session) -> None:
     customers = session.exec(select(Customer).order_by(Customer.id.asc())).all()
     dirty = False
     ts = datetime.now().isoformat(timespec="seconds")
+    # Match stable links first. Never reassign a linked debtor by name.
+    debtors = session.exec(select(Party).where(Party.party_group == "SUNDRY_DEBTOR").order_by(Party.id)).all()
+    linked = {}
+    unlinked = {}
+    for debtor in debtors:
+        if debtor.legacy_customer_id:
+            linked.setdefault(debtor.legacy_customer_id, debtor)
+        else:
+            unlinked.setdefault(_normalize_name(debtor.name).lower(), debtor)
     for customer in customers:
         customer_name = _normalize_name(customer.name)
         if not customer_name:
             continue
-        party = session.exec(
-            select(Party).where(
-                Party.party_group == "SUNDRY_DEBTOR",
-                Party.legacy_customer_id == int(customer.id),
-            )
-        ).first()
+        party = linked.get(customer.id)
         if not party:
-            party = session.exec(
-                select(Party).where(
-                    Party.party_group == "SUNDRY_DEBTOR",
-                    func.lower(func.trim(func.coalesce(Party.name, ""))) == customer_name.lower(),
-                )
-            ).first()
+            party = unlinked.pop(customer_name.lower(), None)
         next_phone = _normalize_phone(customer.phone)
         next_address = _normalize_text(customer.address_line)
         if not party:
@@ -555,7 +561,7 @@ def _validate_receipt_mode(mode: str, cash_amount: float, online_amount: float) 
 
 def _infer_return_refund_mode(row: Return) -> str:
     stored = str(getattr(row, "refund_mode", "") or "").strip().lower()
-    if stored in {"cash", "online", "split", "credit"}:
+    if stored in {"cash", "online", "split", "credit", "customer_credit"}:
         return stored
     credit = _round2(float(getattr(row, "credit_amount", 0.0) or 0.0))
     cash = _round2(float(getattr(row, "refund_cash", 0.0) or 0.0))
@@ -653,6 +659,19 @@ def list_parties(
             )
         stmt = stmt.order_by(func.lower(Party.name).asc(), Party.id.desc()).offset(offset).limit(limit)
         return session.exec(stmt).all()
+
+
+@router.get("/customer-ledger-directory", response_model=List[PartyOut])
+def customer_ledger_directory():
+    """Load debtor identities once without computing balances for every customer."""
+    with get_session() as session:
+        _sync_customer_debtor_parties(session)
+        return session.exec(
+            select(Party).outerjoin(Customer, Customer.id == Party.legacy_customer_id)
+            .where(Party.party_group == "SUNDRY_DEBTOR", Party.is_active.is_(True),
+                   or_(Party.legacy_customer_id.is_(None), Customer.is_active.is_(True)))
+            .order_by(func.lower(Party.name), Party.id.desc())
+        ).all()
 
 
 @router.get("/lookup/{party_id}", response_model=PartyOut)
@@ -1131,32 +1150,66 @@ def create_party_receipt(party_id: int, payload: PartyReceiptCreate) -> Optional
 
 @router.post("/{party_id}/receipts/{receipt_id}/refund", response_model=CustomerAdvanceRefundOut, status_code=201)
 def refund_customer_advance(party_id: int, receipt_id: int, payload: CustomerAdvanceRefundCreate) -> CustomerAdvanceRefundOut:
+    return _return_advance(party_id, payload, receipt_id)
+
+
+@router.post("/{party_id}/advance-refunds/all", response_model=CustomerAdvanceRefundOut, status_code=201)
+def refund_all_customer_advances(party_id: int, payload: CustomerAdvanceRefundCreate):
+    return _return_advance(party_id, payload, None)
+
+
+def _return_advance(party_id, payload, receipt_id):
     with get_session() as session:
         _sync_customer_debtor_parties(session)
+        # Reserve the SQLite writer before reading the available balance.
+        if session.get_bind().dialect.name == "sqlite":
+            session.exec(text("UPDATE party SET id=id WHERE id=:id").bindparams(id=party_id))
         party = session.get(Party, party_id)
-        receipt = session.get(PartyReceipt, receipt_id)
         if not party or party.party_group != "SUNDRY_DEBTOR":
             raise HTTPException(status_code=404, detail="Debtor party not found")
-        if not receipt or int(receipt.party_id) != int(party_id) or receipt.is_deleted:
-            raise HTTPException(status_code=404, detail="Active receipt not found")
         book = str(payload.book or "").strip().upper()
         if book not in {"CASH", "BANK", "SPLIT"}:
             raise HTTPException(status_code=400, detail="book must be CASH, BANK, or SPLIT")
         amount = _round2(payload.amount)
         if amount <= 0:
             raise HTTPException(status_code=400, detail="Refund amount must be greater than 0")
-        _sync_party_receipt_unallocated(session, receipt)
-        refundable = _round2(
-            _as_float(receipt.unallocated_amount)
-            if str(receipt.mode or "").lower() == "credit"
-            else min(_as_float(receipt.unallocated_amount), _party_net_advance(session, party))
-        )
-        if amount > refundable + 0.0001:
-            raise HTTPException(status_code=400, detail=f"Refund exceeds customer's actual available advance of {refundable:.2f}")
+        allocations = []
+        if receipt_id is None:
+            net = _party_net_advance(session, party)
+            session.flush()
+            receipts = session.exec(select(PartyReceipt).where(
+                PartyReceipt.party_id == party_id, PartyReceipt.is_deleted.is_(False),
+                func.lower(PartyReceipt.mode) != "credit", PartyReceipt.unallocated_amount > 0,
+            ).order_by(PartyReceipt.received_at, PartyReceipt.id)).all()
+            available = _round2(min(net, sum(row.unallocated_amount for row in receipts)))
+            if amount != available:
+                raise HTTPException(status_code=409, detail=f"Advance changed. Available: {available:.2f}. Reopen Return All.")
+            remaining = amount
+            for row in receipts:
+                share = _round2(min(remaining, row.unallocated_amount))
+                if share > 0:
+                    allocations.append((row, share))
+                    remaining = _round2(remaining - share)
+                if not remaining:
+                    break
+            if remaining or not allocations:
+                raise HTTPException(status_code=409, detail="Refresh the customer's advances and try again")
+            receipt = allocations[0][0]
+        else:
+            receipt = session.get(PartyReceipt, receipt_id)
+            if not receipt or int(receipt.party_id) != int(party_id) or receipt.is_deleted:
+                raise HTTPException(status_code=404, detail="Active receipt not found")
+            _sync_party_receipt_unallocated(session, receipt)
+            refundable = _round2(receipt.unallocated_amount)
+            if str(receipt.mode or "").lower() != "credit":
+                refundable = min(refundable, _party_net_advance(session, party))
+            if amount > refundable:
+                raise HTTPException(status_code=400, detail=f"Refund exceeds customer's actual available advance of {refundable:.2f}")
+            allocations.append((receipt, amount))
         refund_ts = _normalize_payment_ts(payload.refund_date)
         assert_financial_year_unlocked(session, refund_ts, context="Customer advance refund")
-        cash_amount = amount if book == "CASH" else _round2(payload.cash_amount)
-        bank_amount = amount if book == "BANK" else _round2(payload.bank_amount)
+        cash_amount = amount if book == "CASH" else _round2(payload.cash_amount) if book == "SPLIT" else 0
+        bank_amount = amount if book == "BANK" else _round2(payload.bank_amount) if book == "SPLIT" else 0
         if book == "SPLIT":
             if cash_amount <= 0 or bank_amount <= 0:
                 raise HTTPException(status_code=400, detail="Split return requires both cash and bank amounts")
@@ -1165,7 +1218,8 @@ def refund_customer_advance(party_id: int, receipt_id: int, payload: CustomerAdv
         bank_mode = str(payload.bank_mode or "UPI").strip().upper() if bank_amount > 0 else None
         if bank_amount > 0 and bank_mode not in {"UPI", "NEFT", "RTGS", "IMPS"}:
             raise HTTPException(status_code=400, detail="bank_mode must be UPI, NEFT, RTGS, or IMPS")
-        note = _normalize_text(payload.note) or f"Advance return to {party.name} (receipt #{receipt.id})"
+        reference = f"{len(allocations)} receipts" if receipt_id is None else f"receipt #{receipt.id}"
+        note = _normalize_text(payload.note) or f"Advance return to {party.name} ({reference})"
         refund = CustomerAdvanceRefund(receipt_id=int(receipt.id), party_id=int(party.id), book=book, amount=amount, cash_amount=cash_amount, bank_amount=bank_amount, refunded_at=refund_ts, note=note, bank_mode=bank_mode)
         session.add(refund)
         session.flush()
@@ -1176,11 +1230,16 @@ def refund_customer_advance(party_id: int, receipt_id: int, payload: CustomerAdv
             entry = BankbookEntry(created_at=refund_ts, entry_type="WITHDRAWAL", mode=bank_mode or "UPI", amount=bank_amount, txn_charges=0, note=note, party_id=int(party.id))
             session.add(entry); session.flush(); refund.bankbook_entry_id = int(entry.id)
         session.add(refund)
-        _sync_party_receipt_unallocated(session, receipt)
+        if receipt_id is None:
+            for row, share in allocations:
+                session.add(AdvanceRefundAllocation(refund_id=refund.id, receipt_id=row.id, amount=share))
+        session.flush()
+        for row, _ in allocations:
+            _sync_party_receipt_unallocated(session, row)
         post_customer_advance_refund_voucher(session, refund, party)
         log_audit(session, entity_type="CUSTOMER_ADVANCE_REFUND", entity_id=int(refund.id), action="CREATE", note=f"Returned customer advance #{refund.id}", details={"party_id": party.id, "receipt_id": receipt.id, "book": book, "amount": amount})
         session.commit(); session.refresh(refund)
-        return CustomerAdvanceRefundOut(**refund.model_dump())
+        return CustomerAdvanceRefundOut(**refund.model_dump(), receipt_ids=[row.id for row, _ in allocations])
 
 
 @router.delete("/{party_id}/advance-refunds/{refund_id}", response_model=CustomerAdvanceRefundOut)
@@ -1198,8 +1257,11 @@ def delete_customer_advance_refund(party_id: int, refund_id: int) -> CustomerAdv
         if refund.bankbook_entry_id:
             session.exec(text("DELETE FROM bankbookentry WHERE id = :id").bindparams(id=int(refund.bankbook_entry_id)))
         refund.is_deleted = True; refund.deleted_at = datetime.now().isoformat(timespec="seconds"); session.add(refund)
-        receipt = session.get(PartyReceipt, int(refund.receipt_id))
-        if receipt: _sync_party_receipt_unallocated(session, receipt)
+        session.flush()
+        ids = session.exec(select(AdvanceRefundAllocation.receipt_id).where(
+            AdvanceRefundAllocation.refund_id == refund.id)).all()
+        for receipt in session.exec(select(PartyReceipt).where(PartyReceipt.id.in_(ids or [refund.receipt_id]))):
+            _sync_party_receipt_unallocated(session, receipt)
         mark_voucher_deleted(session, source_type="CUSTOMER_ADVANCE_REFUND", source_id=int(refund.id))
         log_audit(session, entity_type="CUSTOMER_ADVANCE_REFUND", entity_id=int(refund.id), action="DELETE", note=f"Deleted customer advance return #{refund.id}", details={"party_id": party_id, "receipt_id": refund.receipt_id, "amount": refund.amount})
         session.commit(); session.refresh(refund)
@@ -1340,6 +1402,8 @@ def update_party_receipt(party_id: int, receipt_id: int, payload: PartyReceiptUp
             raise HTTPException(status_code=404, detail="Receipt not found")
         if bool(getattr(receipt, "is_deleted", False)):
             raise HTTPException(status_code=400, detail="Deleted receipt cannot be edited. Recover it first.")
+        if receipt.sales_return_id:
+            raise HTTPException(status_code=400, detail="Manage this credit from Sales Return History")
         if getattr(receipt, "exchange_id", None):
             raise HTTPException(status_code=400, detail="Exchange credit must be edited from Exchange History")
 
@@ -1408,7 +1472,7 @@ def update_party_receipt(party_id: int, receipt_id: int, payload: PartyReceiptUp
         receipt.cash_amount = cash
         receipt.online_amount = online
         receipt.total_amount = total_amount
-        refunded_total = _round2(sum(_as_float(row.amount) for row in session.exec(select(CustomerAdvanceRefund).where(CustomerAdvanceRefund.receipt_id == receipt.id, CustomerAdvanceRefund.is_deleted == False)).all()))  # noqa: E712
+        refunded_total = refunded_amount(session, receipt.id)
         if adjusted_total + refunded_total > total_amount + 0.0001:
             raise HTTPException(status_code=400, detail="Receipt total cannot be less than its bill allocations and returned advance")
         receipt.unallocated_amount = _round2(max(0.0, total_amount - adjusted_total - refunded_total))
@@ -1484,6 +1548,8 @@ def recover_party_receipt(party_id: int, receipt_id: int) -> PartyReceiptOut:
         receipt = session.get(PartyReceipt, receipt_id)
         if not receipt or int(receipt.party_id) != int(party_id):
             raise HTTPException(status_code=404, detail="Receipt not found")
+        if receipt.mode == "credit":
+            raise HTTPException(status_code=400, detail="Manage credit through the original return or exchange")
         if not bool(getattr(receipt, "is_deleted", False)):
             return _party_receipt_out(session, receipt)
 
@@ -1575,9 +1641,11 @@ def delete_party_receipt(party_id: int, receipt_id: int) -> PartyReceiptOut:
             raise HTTPException(status_code=404, detail="Receipt not found")
         if bool(getattr(receipt, "is_deleted", False)):
             return _party_receipt_out(session, receipt)
+        if receipt.sales_return_id:
+            raise HTTPException(status_code=400, detail="Manage this credit from Sales Return History")
         if getattr(receipt, "exchange_id", None):
             raise HTTPException(status_code=400, detail="Exchange credit cannot be deleted here; edit the exchange settlement instead")
-        if session.exec(select(CustomerAdvanceRefund).where(CustomerAdvanceRefund.receipt_id == receipt.id, CustomerAdvanceRefund.is_deleted == False)).first():  # noqa: E712
+        if refunded_amount(session, receipt.id) > 0:  # noqa: E712
             raise HTTPException(status_code=409, detail="Delete the advance return before deleting this receipt")
 
         assert_financial_year_unlocked(session, receipt.received_at, context="Customer receipt delete")

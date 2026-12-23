@@ -27,9 +27,10 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { fetchCustomers, getCustomerSummary, moveCustomerBills } from '../../services/customers'
 import { getBill } from '../../services/billing'
 import type { Customer } from '../../lib/types'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
 import { buildSalesReportLink } from '../../lib/reportLinks'
+import { LIVE_FINANCIAL_QUERY_OPTIONS } from '../../lib/financialQueries'
 
 function money(n: number | string | null | undefined) {
   return Number(n || 0).toFixed(2)
@@ -71,12 +72,13 @@ export default function CustomerSummaryPage() {
   const [billOpen, setBillOpen] = useState(false)
   const [billLoading, setBillLoading] = useState(false)
   const [billDetail, setBillDetail] = useState<any | null>(null)
-  const [billEditOpen, setBillEditOpen] = useState(false)
+  const openBillEditor = useEditBill()
 
   const summaryQ = useQuery({
     queryKey: ['customer-summary', numericCustomerId],
     queryFn: () => getCustomerSummary(numericCustomerId),
     enabled: Number.isFinite(numericCustomerId) && numericCustomerId > 0,
+    ...LIVE_FINANCIAL_QUERY_OPTIONS,
   })
 
   const customersQ = useQuery<Customer[], Error>({
@@ -374,7 +376,7 @@ export default function CustomerSummaryPage() {
                 {billDetail.notes ? <Typography sx={{ mt: 1 }}>Notes: <i>{billDetail.notes}</i></Typography> : null}
                 {!billDetail.is_deleted ? (
                   <Box sx={{ pt: 1 }}>
-                    <Button size="small" variant="outlined" startIcon={<EditIcon />} onClick={() => setBillEditOpen(true)}>
+                    <Button size="small" variant="outlined" startIcon={<EditIcon />} onClick={() => openBillEditor(billDetail?.id)}>
                       Edit Bill
                     </Button>
                   </Box>
@@ -394,15 +396,6 @@ export default function CustomerSummaryPage() {
         </DialogContent>
       </Dialog>
 
-      <BillEditDialog
-        open={billEditOpen}
-        bill={billDetail}
-        onClose={() => setBillEditOpen(false)}
-        onSaved={(updated) => {
-          setBillDetail(updated)
-          qc.invalidateQueries({ queryKey: ['customer-summary', numericCustomerId] })
-        }}
-      />
     </Stack>
   )
 }

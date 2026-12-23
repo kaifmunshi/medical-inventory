@@ -30,12 +30,12 @@ import CloseIcon from '@mui/icons-material/Close'
 import EditIcon from '@mui/icons-material/Edit'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { last15DaysRange, toYMD } from '../../lib/date'
-import { getBill, listBills, listPayments } from '../../services/billing'
+import { listBills, listPayments } from '../../services/billing'
 import { listReturns } from '../../services/returns'
 import { listCashbookEntries, updateCashbookEntry, type CashbookType } from '../../services/cashbook'
 import { listBankbookEntries, updateBankbookEntry, type BankbookMode, type BankbookType } from '../../services/bankbook'
 import { fetchPurchases, listPurchasePayments } from '../../services/purchases'
-import BillEditDialog from '../../components/billing/BillEditDialog'
+import { useEditBill } from '../../lib/useEditBill'
 import { useToast } from '../../components/ui/Toaster'
 
 type DayRow = {
@@ -238,9 +238,7 @@ export default function SalesBookPage() {
   const [density, setDensity] = useState<'compact' | 'comfortable'>('comfortable')
   const [dateSort, setDateSort] = useState<'asc' | 'desc'>('asc')
   const [detail, setDetail] = useState<{ row: DisplayRow; kind: DetailKind } | null>(null)
-  const [billEditOpen, setBillEditOpen] = useState(false)
-  const [billLoading, setBillLoading] = useState(false)
-  const [billDetail, setBillDetail] = useState<any | null>(null)
+  const openBillEditor = useEditBill()
   const [bookEdit, setBookEdit] = useState<any | null>(null)
   const [bookType, setBookType] = useState<CashbookType | BankbookType>('EXPENSE')
   const [bookMode, setBookMode] = useState<BankbookMode>('UPI')
@@ -314,7 +312,8 @@ export default function SalesBookPage() {
     for (const b of (qBills.data || []) as any[]) {
       const d = String(b?.date_time || '').slice(0, 10)
       if (!d) continue
-      const total = Number(b?.total_amount || 0)
+      // Returns are deducted separately on their transaction dates.
+      const total = Number(b?.original_total_amount ?? b?.total_amount ?? 0)
       const isCredit = Boolean(b?.is_credit) || String(b?.payment_mode || '').toLowerCase() === 'credit'
       const prev = billsMap.get(d) || { billed: 0, credit: 0 }
       prev.billed += total
@@ -337,7 +336,9 @@ export default function SalesBookPage() {
       const prev = returnsMap.get(d) || { cash: 0, online: 0, credit: 0 }
       prev.cash += Number(r0?.refund_cash || 0)
       prev.online += Number(r0?.refund_online || 0)
-      prev.credit += Number(r0?.credit_amount || 0)
+      // An exchange may apply part of the returned value directly to its replacement.
+      const returned = Number(r0.subtotal_return ?? 0) + Number(r0.rounding_adjustment ?? 0)
+      prev.credit += returned - Number(r0.refund_cash || 0) - Number(r0.refund_online || 0)
       returnsMap.set(d, prev)
     }
 
@@ -636,17 +637,6 @@ export default function SalesBookPage() {
     }
     return { inflow: to2(inflow), outflow: to2(outflow), net: to2(inflow - outflow) }
   }, [detailRows])
-
-  async function editBillFromDetail(billId: number) {
-    setBillLoading(true)
-    try {
-      const bill = await getBill(billId)
-      setBillDetail(bill)
-      setBillEditOpen(true)
-    } finally {
-      setBillLoading(false)
-    }
-  }
 
   function openBookEdit(line: any) {
     const raw = line.raw || {}
@@ -1075,8 +1065,8 @@ export default function SalesBookPage() {
                         <Button
                           size="small"
                           startIcon={<EditIcon />}
-                          onClick={() => (line.book ? openBookEdit(line) : editBillFromDetail(Number(line.targetBillId || line.id)))}
-                          disabled={billLoading || mUpdateBook.isPending}
+                          onClick={() => (line.book ? openBookEdit(line) : openBillEditor(Number(line.targetBillId || line.id)))}
+                          disabled={mUpdateBook.isPending}
                         >
                           Edit
                         </Button>
@@ -1095,16 +1085,6 @@ export default function SalesBookPage() {
           <Button onClick={() => setDetail(null)}>Close</Button>
         </DialogActions>
       </Dialog>
-      <BillEditDialog
-        open={billEditOpen}
-        bill={billDetail}
-        onClose={() => setBillEditOpen(false)}
-        onSaved={(updated) => {
-          setBillDetail(updated)
-          qBills.refetch()
-          qPayments.refetch()
-        }}
-      />
       <Dialog open={!!bookEdit} onClose={() => setBookEdit(null)} fullWidth maxWidth="sm">
         <DialogTitle>Edit {bookEdit?.book === 'bankbook' ? 'Bank Book' : 'Cashbook'} Entry</DialogTitle>
         <DialogContent dividers>

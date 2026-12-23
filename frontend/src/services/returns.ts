@@ -10,7 +10,7 @@ export type CreateReturnBody = {
   source_bill_id: number
   return_date?: string
   items: ReturnLine[]
-  refund_mode: 'cash' | 'online' | 'split' | 'credit' // required by backend; 'credit' adjusts the bill outstanding
+  refund_mode: 'customer_credit' | 'cash' | 'online' | 'split' | 'credit' // required by backend; 'credit' adjusts the bill outstanding
   refund_cash: number                 // required by backend
   refund_online: number               // required by backend
   rounding_adjustment?: number        // actual refund minus computed return value
@@ -18,6 +18,9 @@ export type CreateReturnBody = {
 }
 
 export type ListReturnsParams = {
+  sales_only?: boolean
+  search?: string
+  settlement?: string
   from_date?: string   // YYYY-MM-DD
   to_date?: string     // YYYY-MM-DD (inclusive)
   source_bill_id?: number
@@ -50,7 +53,7 @@ export type ReturnRecord = {
     batch_number?: string | null
     expiry_date?: string | null
   } & ReturnStockMeta>
-  refund_mode: 'cash' | 'online' | 'credit' | 'split'
+  refund_mode: 'customer_credit' | 'cash' | 'online' | 'credit' | 'split'
   credit_amount?: number
   refund_cash: number
   refund_online: number
@@ -75,6 +78,7 @@ export type BillSearchResult = any | any[]
 
 // 🔹 NEW: summary for a bill’s return status
 export type ReturnSummaryRow = {
+  expiry_date?: string | null
   item_id: number
   item_name: string
   brand?: string | null
@@ -173,7 +177,7 @@ export async function getReturn(id: number) {
 export async function updateReturnRefundMode(
   id: number,
   body: {
-    refund_mode: 'cash' | 'online' | 'credit' | 'split'
+    refund_mode: 'customer_credit' | 'cash' | 'online' | 'credit' | 'split'
     refund_cash?: number
     refund_online?: number
     return_date?: string
@@ -236,4 +240,8 @@ export async function updateExchange(id: number, payload: ExchangePayload & { ex
 export async function getReturnSummary(billId: number) {
   const { data } = await api.get(`/returns/summary/${billId}`)
   return data as ReturnSummaryRow[]
+}
+
+export async function undoSalesReturn(id: number) {
+  await api.delete(`/returns/${id}`)
 }

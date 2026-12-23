@@ -1,3 +1,5 @@
+import { requestError } from '../../lib/requestError'
+import { toYMD } from '../../lib/date'
 import { useEffect, useMemo, useState } from 'react'
 import { Box, Button, Chip, Dialog, DialogActions, DialogContent, DialogTitle, MenuItem, Paper, Stack, TextField, Typography } from '@mui/material'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -8,7 +10,7 @@ import { deletePurchasePayment, updatePurchasePayment } from '../../services/pur
 import { useToast } from '../../components/ui/Toaster'
 
 function ymd(date: Date) {
-  return date.toISOString().slice(0, 10)
+  return toYMD(date)
 }
 
 function money(value: number | string | null | undefined) {
@@ -62,8 +64,10 @@ export default function WriteOffAccountPage() {
     const next = new URLSearchParams(params)
     next.set('from', fromDate)
     next.set('to', toDate)
-    accountType === 'all' ? next.delete('account') : next.set('account', accountType)
-    query ? next.set('q', query) : next.delete('q')
+    if (accountType === 'all') next.delete('account')
+    else next.set('account', accountType)
+    if (query) next.set('q', query)
+    else next.delete('q')
     if (next.toString() !== params.toString()) setParams(next, { replace: true })
   }, [accountType, fromDate, params, query, setParams, toDate])
 
@@ -123,7 +127,8 @@ export default function WriteOffAccountPage() {
       setEditRow(null)
       await queryClient.invalidateQueries()
       toast.push('Write-off updated', 'success')
-    } catch (error: any) {
+    } catch (caught) {
+      const error = requestError(caught)
       toast.push(String(error?.response?.data?.detail || error?.message || 'Write-off update failed'), 'error')
     } finally {
       setSaving(false)
@@ -139,7 +144,8 @@ export default function WriteOffAccountPage() {
       else await deletePurchasePayment(Number(tx.document_id), Number(tx.payment_id))
       await queryClient.invalidateQueries()
       toast.push('Write-off deleted and balance recalculated', 'success')
-    } catch (error: any) {
+    } catch (caught) {
+      const error = requestError(caught)
       toast.push(String(error?.response?.data?.detail || error?.message || 'Write-off delete failed'), 'error')
     } finally {
       setSaving(false)

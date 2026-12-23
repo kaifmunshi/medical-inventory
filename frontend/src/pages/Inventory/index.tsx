@@ -1,6 +1,11 @@
+import { buildGroupKey, findExactProduct } from '../../lib/inventoryIdentity'
+import { stockBreakdownForUnits } from './stockBreakdown'
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 // frontend/src/pages/Inventory/index.tsx
 
 import {
+  Alert,
   Box,
   Button,
   IconButton,
@@ -20,7 +25,7 @@ import {
   Chip,
   useMediaQuery,
 } from '@mui/material'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 
@@ -45,7 +50,6 @@ import Inventory2OutlinedIcon from '@mui/icons-material/Inventory2Outlined'
 
 import AdjustStockDialog from '../../components/ui/AdjustStockDialog'
 import { useToast } from '../../components/ui/Toaster'
-import { PRODUCT_SEARCH_MIN_CHARS, PRODUCT_SEARCH_PROMPT } from '../../lib/constants'
 import {
   notifyProductMasterChanged,
   subscribeProductMasterChanged,
@@ -86,74 +90,6 @@ function unitStockLabel(qty: number, unit?: string | null) {
   return `${Number(qty || 0)} ${String(unit || 'Unit').trim() || 'Unit'}`
 }
 
-function stockBreakdownForUnits(items: any[], fallbackTotal: number) {
-  const visibleItems = items.filter((item) => !item.is_archived)
-  const activeItems = visibleItems.filter((item) => Number(item.stock || 0) !== 0)
-  const hasLoose = visibleItems.some((item) => Boolean(item.is_loose_stock || item.loose_sale_enabled))
-  if (!hasLoose) {
-    const firstItem = visibleItems[0]
-    return {
-      hasLoose: false,
-      fallbackTotal,
-      packQty: fallbackTotal,
-      looseQty: 0,
-      packUnit: firstItem?.stock_unit_label || firstItem?.parent_unit_name || 'Unit',
-      looseUnit: 'Unit',
-      conversionQty: 0,
-      equivalentQty: fallbackTotal,
-    }
-  }
-
-  const packQty = activeItems
-    .filter((item) => !item.is_loose_stock)
-    .reduce((sum, item) => sum + Number(item.stock || 0), 0)
-  const looseQty = activeItems
-    .filter((item) => item.is_loose_stock)
-    .reduce((sum, item) => sum + Number(item.stock || 0), 0)
-  const firstPack = visibleItems.find((item) => !item.is_loose_stock)
-  const firstLoose = visibleItems.find((item) => item.is_loose_stock)
-  const packUnit = firstPack?.stock_unit_label || firstPack?.parent_unit_name || 'Pack'
-  const looseUnit = firstLoose?.stock_unit_label || firstLoose?.child_unit_name || firstPack?.child_unit_name || 'Unit'
-  const conversionQty = Number(firstLoose?.conversion_qty || firstPack?.conversion_qty || 0)
-  return {
-    hasLoose: true,
-    fallbackTotal,
-    packQty,
-    looseQty,
-    packUnit,
-    looseUnit,
-    conversionQty,
-    equivalentQty: conversionQty > 0 ? packQty * conversionQty + looseQty : fallbackTotal,
-  }
-}
-
-function buildGroupKey(it: any) {
-  const name = productNameKey(it?.name)
-  const brand = String(it?.brand ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
-  return `${name}__${brand}`
-}
-
-function productNameKey(value?: string | null) {
-  return String(value ?? '')
-    .trim()
-    .replace(/\s+/g, ' ')
-    .toLowerCase()
-    .replace(/\b(\d+)\s+(g|gm|ml|tab|tabs|tablet|tablets|cap|caps|n)\b/g, '$1$2')
-}
-
-function findExactProduct(products: any[], name?: string, brand?: string, categoryId?: number | null) {
-  const nameKey = productNameKey(name)
-  const brandKey = String(brand || '').trim().replace(/\s+/g, ' ').toLowerCase()
-  const hasCategory = categoryId !== undefined
-  const categoryKey = Number(categoryId || 0)
-  const matches = products.filter((product) => (
-    productNameKey(product?.name) === nameKey
-    && String(product?.brand || '').trim().replace(/\s+/g, ' ').toLowerCase() === brandKey
-    && (!hasCategory || Number(product?.category_id || 0) === categoryKey)
-  ))
-  return matches.find((product) => product?.is_active !== false) || matches[0] || null
-}
-
 export default function Inventory() {
   const toast = useToast()
   const navigate = useNavigate()
@@ -161,13 +97,32 @@ export default function Inventory() {
   const currentSearchParams = searchParams.toString()
   const isSm = useMediaQuery('(max-width:900px)')
 
-  const [q, setQ] = useState(searchParams.get('q') || '')
-  const [debouncedQ, setDebouncedQ] = useState('') // ✅ debounce search input
-  const [rackQ, setRackQ] = useState(searchParams.get('rack') || '')
-  const [debouncedRackQ, setDebouncedRackQ] = useState('')
-  const [brandFilter, setBrandFilter] = useState(searchParams.get('brand') || '')
-  const [categoryFilter, setCategoryFilter] = useState(searchParams.get('category') || '')
-  const [expiryFilter, setExpiryFilter] = useState(searchParams.get('expiry') === 'missing' ? 'missing' : '')
+  const LIMIT = 50
+  const q = searchParams.get('q') || ''
+  const rackQ = searchParams.get('rack') || ''
+  const brandFilter = searchParams.get('brand') || ''
+  const categoryFilter = searchParams.get('category') || ''
+  const expiryFilter = searchParams.get('expiry') === 'missing' ? 'missing' : ''
+  const page = Number(searchParams.get('page'))
+  const pageOffset = Number.isSafeInteger(page) && page > 0 && page <= 1000000 ? (page - 1) * LIMIT : 0
+  const [effectiveInventorySearch, setSearch] = useState(q.trim())
+  const [debouncedRackQ, setDebouncedRackQ] = useState(rackQ.trim())
+  const waitingForInput = effectiveInventorySearch !== q.trim() || debouncedRackQ !== rackQ.trim()
+
+  function changeFilter(key: string, value: string) {
+    const next = new URLSearchParams(searchParams)
+    if (value) next.set(key, value)
+    else next.delete(key)
+    next.delete('page')
+    setSearchParams(next, { replace: true })
+  }
+
+  function setPageOffset(offset: number) {
+    const next = new URLSearchParams(searchParams)
+    if (offset > 0) next.set('page', String(1 + Math.floor(offset / LIMIT)))
+    else next.delete('page')
+    setSearchParams(next, { replace: true })
+  }
 
   const [openForm, setOpenForm] = useState(false)
   const [editing, setEditing] = useState<any | null>(null)
@@ -177,7 +132,6 @@ export default function Inventory() {
   const [productBrandOpen, setProductBrandOpen] = useState(false)
   const [productCategoryOpen, setProductCategoryOpen] = useState(false)
   const [brandFilterOptionsOpen, setBrandFilterOptionsOpen] = useState(false)
-  const [categoryFilterOptionsOpen, setCategoryFilterOptionsOpen] = useState(false)
   const [productBrandName, setProductBrandName] = useState('')
   const [productCategoryName, setProductCategoryName] = useState('')
   const [productForm, setProductForm] = useState<ProductPayload>({
@@ -193,54 +147,14 @@ export default function Inventory() {
   })
   const [adjustId, setAdjustId] = useState<number | null>(null)
   const [adjustName, setAdjustName] = useState<string>('')
-  const inventoryUrlSyncRef = useRef<string | null>(null)
-
-  // ✅ Debounce typing to avoid calling API on every keystroke
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedQ(q.trim()), 600)
-    return () => clearTimeout(t)
-  }, [q])
-  useEffect(() => {
-    const t = setTimeout(() => setDebouncedRackQ(rackQ.trim()), 600)
-    return () => clearTimeout(t)
-  }, [rackQ])
-  useEffect(() => {
-    if (inventoryUrlSyncRef.current === currentSearchParams) {
-      inventoryUrlSyncRef.current = null
-      return
-    }
-    setQ(searchParams.get('q') || '')
-    setRackQ(searchParams.get('rack') || '')
-    setBrandFilter(searchParams.get('brand') || '')
-    setCategoryFilter(searchParams.get('category') || '')
-    setExpiryFilter(searchParams.get('expiry') === 'missing' ? 'missing' : '')
-  }, [currentSearchParams])
-
-  useEffect(() => {
-    const next = new URLSearchParams()
-    if (debouncedQ.length >= PRODUCT_SEARCH_MIN_CHARS) next.set('q', debouncedQ)
-    if (debouncedRackQ) next.set('rack', debouncedRackQ)
-    if (brandFilter) next.set('brand', brandFilter)
-    if (categoryFilter) next.set('category', categoryFilter)
-    if (expiryFilter === 'missing') next.set('expiry', 'missing')
-    const nextSearch = next.toString()
-    if (nextSearch !== currentSearchParams) {
-      inventoryUrlSyncRef.current = nextSearch
-      setSearchParams(next, { replace: true })
-    }
-  }, [brandFilter, categoryFilter, currentSearchParams, debouncedQ, debouncedRackQ, expiryFilter, setSearchParams])
-
   const qc = useQueryClient()
-  const LIMIT = 50
-  const [pageOffset, setPageOffset] = useState(0)
-  const effectiveInventorySearch = debouncedQ.length >= PRODUCT_SEARCH_MIN_CHARS ? debouncedQ : ''
-  const hasInventorySearch = effectiveInventorySearch.length >= PRODUCT_SEARCH_MIN_CHARS
-  const hasInventoryRackFilter = debouncedRackQ.trim() !== ''
-  const canLoadInventory = hasInventorySearch || hasInventoryRackFilter || brandFilter !== '' || categoryFilter !== '' || expiryFilter !== ''
-
   useEffect(() => {
-    setPageOffset(0)
-  }, [brandFilter, canLoadInventory, categoryFilter, debouncedRackQ, effectiveInventorySearch, expiryFilter])
+    const timer = setTimeout(() => {
+      setSearch(q.trim())
+      setDebouncedRackQ(rackQ.trim())
+    }, q || rackQ ? 250 : 0)
+    return () => clearTimeout(timer)
+  }, [q, rackQ])
 
   useEffect(() => {
     return subscribeProductMasterChanged(() => {
@@ -256,9 +170,11 @@ export default function Inventory() {
     data,
     isLoading,
     isFetching,
+    isError,
+    refetch,
   } = useQuery({
+    enabled: !waitingForInput,
     queryKey: ['inventory-items', effectiveInventorySearch, debouncedRackQ, brandFilter, categoryFilter, expiryFilter, pageOffset],
-    enabled: canLoadInventory,
     queryFn: async ({ signal }) => {
       try {
         const rackFilter =
@@ -271,26 +187,26 @@ export default function Inventory() {
           missing_expiry: expiryFilter === 'missing' ? true : undefined,
           grouped: true,
         }, { signal })
-      } catch (err: any) {
+      } catch (caught) {
+        const err = requestError(caught)
         if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError') throw err
         const msg = err?.response?.data?.detail || err?.message || 'Failed to load inventory'
         toast.push(String(msg), 'error')
         throw err
       }
     },
-    staleTime: 60_000,
+    staleTime: 0,
     gcTime: 5 * 60_000,
-    refetchOnWindowFocus: false,
+    refetchOnWindowFocus: true,
     retry: false,
   })
 
-  const rows = useMemo(() => (canLoadInventory ? data?.items ?? [] : []), [canLoadInventory, data])
-  const totalRows = canLoadInventory ? Number(data?.total || 0) : 0
+  const rows = useMemo(() => data?.items ?? [], [data])
+  const totalRows = Number(data?.total || 0)
   const hasPrevPage = pageOffset > 0
-  const hasNextPage = canLoadInventory && data?.next_offset != null
+  const hasNextPage = data?.next_offset != null
   const hasFilters = q.trim() !== '' || rackQ.trim() !== '' || brandFilter !== '' || categoryFilter !== '' || expiryFilter !== ''
   const shouldLoadBrandOptions = brandFilterOptionsOpen || productOpen || productBrandOpen || brandFilter !== ''
-  const shouldLoadCategoryOptions = canLoadInventory || categoryFilterOptionsOpen || productOpen || productCategoryOpen || openForm || categoryFilter !== ''
 
   const brandsQ = useQuery({
     queryKey: ['inventory-brands'],
@@ -302,7 +218,6 @@ export default function Inventory() {
   const categoriesQ = useQuery({
     queryKey: ['inventory-categories'],
     queryFn: () => fetchCategories({ active_only: false }),
-    enabled: shouldLoadCategoryOptions,
     staleTime: 5 * 60_000,
     refetchOnWindowFocus: false,
   })
@@ -318,12 +233,12 @@ export default function Inventory() {
   }, [categoriesQ.data])
 
   useEffect(() => {
-    if (!data || isFetching || pageOffset === 0) return
-    if (totalRows === 0 || pageOffset < totalRows) return
+    if (!data || waitingForInput || isError || isFetching || pageOffset === 0) return
+    if (pageOffset < totalRows) return
     setPageOffset(Math.max(0, Math.floor((totalRows - 1) / LIMIT) * LIMIT))
-  }, [data, isFetching, pageOffset, totalRows])
+  }, [data, isFetching, isError, waitingForInput, pageOffset, totalRows])
 
-  // ✅ Group rows by (name + brand) ALWAYS (includes stock=0 batches)
+  // ✅ Group rows by (name + brand + category) (includes stock=0 batches)
   const groups = useMemo(() => {
     const map = new Map<string, any[]>()
 
@@ -338,28 +253,27 @@ export default function Inventory() {
       const sorted = [...items].sort((a, b) => {
         const da = toIsoDateOnly(a?.expiry_date)
         const db = toIsoDateOnly(b?.expiry_date)
-        if (!da && !db) return 0
-        if (!da) return 1
-        if (!db) return -1
-        return da.localeCompare(db)
+        return (da || '9999-12-31').localeCompare(db || '9999-12-31') ||
+          Number(a.mrp) - Number(b.mrp) || Number(a.id) - Number(b.id)
       })
 
       const totalStock = sorted.reduce((sum, x) => sum + (Number(x.stock) || 0), 0)
       const stockBreakdown = stockBreakdownForUnits(sorted, totalStock)
-      const inStock = sorted.filter((x) => Number(x?.stock ?? 0) > 0)
+      const matching = sorted.filter((x) => x.matches_filter !== false)
+      const inStock = matching.filter((x) => Number(x?.stock ?? 0) > 0)
       // UI rule:
       // - if any in-stock batch exists, hide zero-stock batches in table rows
       // - if all batches are zero, show exactly one batch row (earliest expiry)
-      const displayItems = inStock.length > 0 ? inStock : sorted.slice(0, 1)
+      const displayItems = inStock.length > 0 ? inStock : matching.slice(0, 1)
 
-      const racks = new Set(displayItems.map((x) => String(x.rack_number ?? 0)))
-      const rackLabel = racks.size === 1 ? (displayItems[0]?.rack_number ?? 0) : '-'
+      const racks = new Set(sorted.map((x) => Number(x.rack_number ?? 0)))
+      const rackLabel = [...racks].sort((a, b) => a - b).join(', ')
 
-      const earliestExpiryIso = toIsoDateOnly(displayItems[0]?.expiry_date)
+      const earliestExpiryIso = toIsoDateOnly(sorted[0]?.expiry_date)
       const expiryLabel = earliestExpiryIso ? formatExpiry(earliestExpiryIso) : '-'
 
       // ✅ MRP label + show "batches" ONLY if MRP varies
-      const mrpNums = displayItems.map((x) => Number(x.mrp)).filter((n) => Number.isFinite(n))
+      const mrpNums = sorted.map((x) => Number(x.mrp)).filter((n) => Number.isFinite(n))
 
       let mrpLabel: string | number = '-'
       let hasMrpVariance = false
@@ -371,23 +285,23 @@ export default function Inventory() {
         mrpLabel = min === max ? min : `${min}–${max}`
       }
 
-      const groupCategoryId = sorted.find((x) => x?.category_id != null)?.category_id
+      const groupCategoryId = matching.find((x) => x?.category_id != null)?.category_id
 
       return {
         key,
         name: sorted[0]?.name,
         brand: sorted[0]?.brand,
         category_id: groupCategoryId,
-        categoryName: groupCategoryId ? categoryNameById.get(Number(groupCategoryId)) || '-' : '-',
+        categoryName: matching[0]?.category_name || categoryNameById.get(Number(groupCategoryId)) || (groupCategoryId ? `Category #${groupCategoryId}` : 'Uncategorized'),
         rackLabel,
         expiryLabel,
         mrpLabel,
         hasMrpVariance, // ✅ NEW
         totalStock,
         stockBreakdown,
-        count: displayItems.length, // visible batch rows only
+        mrpCount: new Set(mrpNums).size,
         totalBatchCount: sorted.length, // all batches
-        items: sorted, // all batches (ledger)
+        items: matching, // keep category edits scoped to the current filter
         displayItems, // visible in table
       }
     })
@@ -416,7 +330,7 @@ export default function Inventory() {
       qc.invalidateQueries({ queryKey: ['dash-inventory'] })
       toast.push('Saved', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Create failed'
       toast.push(String(msg), 'error')
     },
@@ -455,7 +369,7 @@ export default function Inventory() {
       notifyProductMasterChanged()
       toast.push('Item updated', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Update failed'
       toast.push(String(msg), 'error')
     },
@@ -470,7 +384,7 @@ export default function Inventory() {
       qc.invalidateQueries({ queryKey: ['dash-inventory'] })
       toast.push('Stock adjusted', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Adjust stock failed'
       toast.push(String(msg), 'error')
     },
@@ -548,7 +462,7 @@ export default function Inventory() {
       notifyProductMasterChanged()
       toast.push('Product master saved', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Product save failed'
       if (String(msg) === 'Product creation cancelled') return
       toast.push(String(msg), 'error')
@@ -579,7 +493,7 @@ export default function Inventory() {
       notifyProductMasterChanged()
       toast.push('Product deleted', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Product delete failed'
       toast.push(String(msg), 'error')
     },
@@ -596,7 +510,7 @@ export default function Inventory() {
       notifyProductMasterChanged()
       toast.push('Brand added', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to add brand'
       toast.push(String(msg), 'error')
     },
@@ -614,7 +528,7 @@ export default function Inventory() {
       notifyProductMasterChanged()
       toast.push('Category added', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to add category'
       toast.push(String(msg), 'error')
     },
@@ -666,7 +580,7 @@ export default function Inventory() {
       name,
       brand,
       category_id: product?.category_id || group?.category_id || undefined,
-      default_rack_number: product?.default_rack_number ?? Number(group?.rackLabel || group?.displayItems?.[0]?.rack_number || 0),
+      default_rack_number: product?.default_rack_number ?? Number(group?.displayItems?.[0]?.rack_number || 0),
       printed_price: product?.printed_price ?? Number(group?.displayItems?.[0]?.mrp || 0),
       loose_sale_enabled: Boolean(product?.loose_sale_enabled),
       parent_unit_name: product?.parent_unit_name || '',
@@ -677,19 +591,13 @@ export default function Inventory() {
   }
 
   function currentInventoryPath() {
-    const params = new URLSearchParams()
-    if (q.trim().length >= PRODUCT_SEARCH_MIN_CHARS) params.set('q', q.trim())
-    if (rackQ.trim()) params.set('rack', rackQ.trim())
-    if (brandFilter) params.set('brand', brandFilter)
-    if (categoryFilter) params.set('category', categoryFilter)
-    if (expiryFilter === 'missing') params.set('expiry', 'missing')
-    const qs = params.toString()
-    return qs ? `/inventory?${qs}` : '/inventory'
+    return currentSearchParams ? `/inventory?${currentSearchParams}` : '/inventory'
   }
 
   function stockCardPathForGroup(group: any) {
     const params = new URLSearchParams()
     params.set('name', String(group?.name || ''))
+    params.set('categoryId', String(group?.category_id ?? 0))
     if (group?.brand) params.set('brand', String(group.brand))
     params.set('tab', 'summary')
     params.set('returnTo', currentInventoryPath())
@@ -699,6 +607,7 @@ export default function Inventory() {
   function stockCardPathForBatch(group: any, item: any) {
     const params = new URLSearchParams()
     params.set('name', String(group?.name || ''))
+    params.set('categoryId', String(group?.category_id ?? 0))
     if (group?.brand) params.set('brand', String(group.brand))
     if (item?.id) params.set('batchId', String(item.id))
     params.set('tab', 'batch')
@@ -715,7 +624,6 @@ export default function Inventory() {
   }
 
   function renderPageControls() {
-    if (!canLoadInventory) return null
     return (
       <Stack
         direction={{ xs: 'column', sm: 'row' }}
@@ -732,7 +640,7 @@ export default function Inventory() {
             size="small"
             variant="outlined"
             disabled={!hasPrevPage || isFetching}
-            onClick={() => setPageOffset((prev) => Math.max(0, prev - LIMIT))}
+            onClick={() => setPageOffset(Math.max(0, pageOffset - LIMIT))}
           >
             Previous
           </Button>
@@ -765,7 +673,7 @@ export default function Inventory() {
           <TextField
             placeholder="Search by medicine name or brand"
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onChange={(e) => changeFilter('q', e.target.value)}
             fullWidth
             size="small"
             InputProps={{
@@ -776,7 +684,7 @@ export default function Inventory() {
               ),
               endAdornment: q ? (
                 <InputAdornment position="end">
-                  <IconButton size="small" onClick={() => setQ('')} edge="end">
+                  <IconButton size="small" onClick={() => changeFilter('q', '')} edge="end">
                     <CloseIcon fontSize="small" />
                   </IconButton>
                 </InputAdornment>
@@ -794,7 +702,7 @@ export default function Inventory() {
           <TextField
             placeholder="Rack no."
             value={rackQ}
-            onChange={(e) => setRackQ(e.target.value.replace(/[^\d]/g, ''))}
+            onChange={(e) => changeFilter('rack', e.target.value.replace(/[^\d]/g, ''))}
             type="text"
             size="small"
             inputProps={{ inputMode: 'numeric', pattern: '[0-9]*' }}
@@ -806,7 +714,7 @@ export default function Inventory() {
               ),
               endAdornment: rackQ ? (
                 <InputAdornment position="end">
-                  <IconButton size="small" onClick={() => setRackQ('')} edge="end">
+                  <IconButton size="small" onClick={() => changeFilter('rack', '')} edge="end">
                     <CloseIcon fontSize="small" />
                   </IconButton>
                 </InputAdornment>
@@ -826,7 +734,7 @@ export default function Inventory() {
             select
             label="Brand"
             value={brandFilter}
-            onChange={(e) => setBrandFilter(e.target.value)}
+            onChange={(e) => changeFilter('brand', e.target.value)}
             SelectProps={{ onOpen: () => setBrandFilterOptionsOpen(true) }}
             size="small"
             sx={{ width: { xs: '100%', md: 190 }, '& .MuiOutlinedInput-root': { borderRadius: 2.5, background: '#fff', minHeight: 46 } }}
@@ -843,12 +751,12 @@ export default function Inventory() {
             select
             label="Category"
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            SelectProps={{ onOpen: () => setCategoryFilterOptionsOpen(true) }}
+            onChange={(e) => changeFilter('category', e.target.value)}
             size="small"
             sx={{ width: { xs: '100%', md: 210 }, '& .MuiOutlinedInput-root': { borderRadius: 2.5, background: '#fff', minHeight: 46 } }}
           >
             <MenuItem value="">All Categories</MenuItem>
+            <MenuItem value="0">Uncategorized</MenuItem>
             {(categoriesQ.data || []).map((category) => (
               <MenuItem key={category.id} value={String(category.id)}>
                 {category.name}
@@ -860,7 +768,7 @@ export default function Inventory() {
             select
             label="Expiry"
             value={expiryFilter}
-            onChange={(e) => setExpiryFilter(e.target.value)}
+            onChange={(e) => changeFilter('expiry', e.target.value)}
             size="small"
             sx={{ width: { xs: '100%', md: 190 }, '& .MuiOutlinedInput-root': { borderRadius: 2.5, background: '#fff', minHeight: 46 } }}
           >
@@ -892,11 +800,7 @@ export default function Inventory() {
             <Button
               size="small"
               onClick={() => {
-                setQ('')
-                setRackQ('')
-                setBrandFilter('')
-                setCategoryFilter('')
-                setExpiryFilter('')
+                setSearchParams({}, { replace: true })
               }}
               sx={{ alignSelf: { xs: 'flex-start', sm: 'center' } }}
             >
@@ -907,8 +811,12 @@ export default function Inventory() {
       </Paper>
 
       <Paper sx={{ p: 2, minWidth: 0, width: '100%', overflow: 'hidden' }}>
-        {canLoadInventory && isLoading ? (
+        {waitingForInput || isLoading ? (
           <Loading />
+        ) : isError ? (
+          <Alert severity="error" action={<Button onClick={() => void refetch()}>Retry</Button>}>
+            Inventory could not be loaded. Check the connection and retry.
+          </Alert>
         ) : (
           <>
             {renderPageControls()}
@@ -988,7 +896,7 @@ export default function Inventory() {
                 </thead>
 
                 <tbody>
-                  {groups.flatMap((g: any) => {
+                  {groups.flatMap((g) => {
                     const isOut = Number(g.totalStock || 0) <= 0
 
                     const parentRow = (
@@ -1018,7 +926,7 @@ export default function Inventory() {
                             {Number(g.totalBatchCount || 0) > 1 && (
                               <Chip
                                 size="small"
-                                label={`${g.totalBatchCount} separate entries`}
+                                label={`${g.totalBatchCount} batches`}
                                 variant="outlined"
                                 sx={{ fontWeight: 800, borderRadius: 999 }}
                               />
@@ -1028,7 +936,7 @@ export default function Inventory() {
                             {g.hasMrpVariance && (
                               <Chip
                                 size="small"
-                                label={`${g.count} MRPs`}
+                                label={`${g.mrpCount} MRPs`}
                                 variant="outlined"
                                 sx={{ fontWeight: 800, borderRadius: 999 }}
                               />
@@ -1142,7 +1050,7 @@ export default function Inventory() {
                                 </td>
                                 <td>{it.rack_number ?? 0}</td>
                                 <td>{g.brand || '-'}</td>
-                                <td>{g.categoryName || '-'}</td>
+                                <td>{it.category_name || categoryNameById.get(Number(it.category_id)) || '-'}</td>
                                 <td>{formatExpiry(it.expiry_date)}</td>
                                 <td>{Number(it.mrp || 0)}</td>
                                 <td>
@@ -1192,10 +1100,10 @@ export default function Inventory() {
               </table>
             </Box>
 
-            {(!canLoadInventory || (!isFetching && rows.length === 0)) && (
+            {(!isFetching && rows.length === 0) && (
               <Box sx={{ py: 3, textAlign: 'center' }}>
                 <Typography variant="body2" color="text.secondary">
-                  {canLoadInventory ? 'No items found.' : PRODUCT_SEARCH_PROMPT}
+                  No items found.
                 </Typography>
               </Box>
             )}

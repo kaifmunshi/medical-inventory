@@ -3,11 +3,13 @@ import re
 from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from sqlalchemy import func
+from sqlalchemy import func, text
+from pydantic import BaseModel
+from backend.db_health import PAIR_SQL
 from sqlmodel import select
 
 from backend.accounting import mark_voucher_deleted, post_loan_adjustment_voucher, post_loan_voucher, post_opening_loan_voucher
-from backend.controls import assert_financial_year_unlocked
+from backend.controls import assert_financial_year_unlocked, log_audit
 from backend.db import get_session
 from backend.models import BankbookEntry, Bill, CashbookEntry, LoanAccountOut, LoanAdjustment, LoanAdjustmentCreate, LoanAdjustmentUpdate, LoanOpening, LoanOpeningCreate, LoanReconcileCreate, OpeningLoanReturnCreate, Party
 from backend.security import require_min_role
@@ -25,6 +27,63 @@ def _loan_model(book: str):
 
 def _loan_date(loan) -> str:
     return str(getattr(loan, "opening_date", None) or getattr(loan, "created_at", ""))[:10]
+
+
+class OpeningMatch(BaseModel):
+    opening_id: int
+    adjustment_id: int
+    bank_id: int
+    cash_id: int
+    party_id: int
+    amount: float
+    date: str
+
+
+def _matches(session):
+    rows = session.execute(text(PAIR_SQL))
+    return [OpeningMatch(opening_id=o, adjustment_id=a, bank_id=b, cash_id=c,
+                         party_id=p, amount=value, date=date)
+            for o, a, b, c, p, value, date in rows]
+
+
+@router.get("/opening-matches")
+def opening_matches():
+    with get_session() as session:
+        return _matches(session)
+
+
+@router.post("/link-opening-repayment")
+def link_opening_repayment(payload: OpeningMatch):
+    require_min_role("MANAGER", context="Correct loan repayment")
+    with get_session() as session:
+        # Serialize validation and posting so two terminals cannot apply the same correction.
+        session.execute(text("BEGIN IMMEDIATE"))
+        matches = _matches(session)
+        if payload not in matches:
+            raise HTTPException(status_code=409, detail="Loan or repayment changed. Refresh before continuing.")
+        if sum(m.opening_id == payload.opening_id or m.bank_id == payload.bank_id for m in matches) != 1:
+            raise HTTPException(status_code=409, detail="Multiple matches found. Review the original entries before correcting.")
+        opening = session.get(LoanOpening, payload.opening_id)
+        adjustment = session.get(LoanAdjustment, payload.adjustment_id)
+        bank = session.get(BankbookEntry, payload.bank_id)
+        cash = session.get(CashbookEntry, payload.cash_id)
+        party = session.get(Party, payload.party_id)
+        if not party or party.party_group != "SUNDRY_DEBTOR" or bank.is_suspense or cash.is_suspense:
+            raise HTTPException(status_code=409, detail="Review the borrower and suspense entries first")
+        for date in (opening.opening_date, adjustment.adjusted_at, bank.created_at, cash.created_at):
+            assert_financial_year_unlocked(session, date, context="Loan correction")
+        before = {"opening": opening.model_dump(), "adjustment": adjustment.model_dump()}
+        opening.is_deleted = True
+        adjustment.loan_book = "BANK"
+        adjustment.loan_entry_id = bank.id
+        session.add_all([opening, adjustment])
+        mark_voucher_deleted(session, source_type="OPENING_LOAN", source_id=opening.id)
+        post_loan_adjustment_voucher(session, adjustment, party)
+        log_audit(session, entity_type="LOAN_ADJUSTMENT", entity_id=adjustment.id,
+                  action="LINK_OPENING_REPAYMENT", note=f"Moved cash repayment #{cash.id} to bank loan #{bank.id}",
+                  details={"before": before, "match": payload.model_dump()})
+        session.commit()
+        return {"ok": True}
 
 
 @router.get("/reconciliation-candidates")
@@ -53,7 +112,13 @@ def reconcile_existing_entry(payload: LoanReconcileCreate):
     if book not in {"CASH", "BANK"} or role not in {"DISBURSEMENT", "REPAYMENT"}:
         raise HTTPException(status_code=400, detail="Invalid book or reconciliation role")
     with get_session() as session:
+        session.execute(text("BEGIN IMMEDIATE"))
         model = BankbookEntry if book == "BANK" else CashbookEntry
+        field = LoanAdjustment.bankbook_entry_id if book == "BANK" else LoanAdjustment.cashbook_entry_id
+        if session.exec(select(LoanAdjustment.id).where(
+            field == payload.entry_id, LoanAdjustment.is_deleted.is_(False)
+        )).first():
+            raise HTTPException(status_code=409, detail="This repayment is already linked to a loan")
         row = session.get(model, payload.entry_id)
         party = session.get(Party, payload.party_id)
         if not row:
@@ -95,7 +160,7 @@ def reconcile_existing_entry(payload: LoanReconcileCreate):
                                             opening_date=opening_date, note="Historical loan balance before recorded return")
             else:
                 loan = session.get(_loan_model(target_book), payload.target_loan_entry_id) if target_book in {"CASH", "BANK", "OPENING"} and payload.target_loan_entry_id else None
-            if not loan or (target_book != "OPENING" and loan.entry_type != "LOAN") or int(loan.party_id or 0) != int(party.id):
+            if not loan or (target_book == "OPENING" and loan.is_deleted) or (target_book != "OPENING" and loan.entry_type != "LOAN") or int(loan.party_id or 0) != int(party.id):
                 raise HTTPException(status_code=400, detail="Select a matching loan account for this repayment")
             account = _account(session, loan, target_book)
             if float(row.amount or 0) > account.outstanding_amount + 0.0001:

@@ -127,6 +127,7 @@ export type InventoryGroupBatch = {
 }
 
 export type InventoryGroupDetail = {
+  category_name?: string | null
   key: string
   name: string
   brand?: string | null
@@ -394,6 +395,7 @@ export async function adjustStock(id: number, delta: number): Promise<Item> {
 export async function getGroupLedger(params: {
   name: string
   brand?: string | null
+  category_id?: number
   from_date?: string
   to_date?: string
   reason?: string
@@ -404,6 +406,7 @@ export async function getGroupLedger(params: {
   const { data } = await api.get('/inventory/ledger/group', {
     params: {
       name: params.name,
+      category_id: params.category_id,
       brand: params.brand ?? '', // keep backend behavior
       from_date: params.from_date,
       to_date: params.to_date,
@@ -424,10 +427,12 @@ export async function getGroupLedger(params: {
 export async function getItemGroup(params: {
   name: string
   brand?: string | null
+  category_id?: number
 }): Promise<InventoryGroupDetail> {
   const { data } = await api.get('/inventory/group', {
     params: {
       name: params.name,
+      category_id: params.category_id,
       brand: params.brand ?? '',
     },
   })
@@ -437,6 +442,7 @@ export async function getItemGroup(params: {
 export async function getGroupLedgerSummary(params: {
   name: string
   brand?: string | null
+  category_id?: number
   item_id?: number
   from_date?: string
   to_date?: string
@@ -444,6 +450,7 @@ export async function getGroupLedgerSummary(params: {
   const { data } = await api.get('/inventory/group/summary', {
     params: {
       name: params.name,
+      category_id: params.category_id,
       brand: params.brand ?? '',
       item_id: params.item_id,
       from_date: params.from_date,

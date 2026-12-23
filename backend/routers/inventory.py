@@ -1,15 +1,15 @@
 # F:\medical-inventory\backend\routers\inventory.py
 
 from collections import defaultdict
-import logging
 from math import isfinite
 import re
+import logging
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from sqlmodel import select
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel
-from backend.utils.archive_rules import apply_archive_rules
+from backend.utils.archive_rules import apply_archive_rules, inventory_category
 from sqlalchemy import and_, case, func, or_, exists
 from sqlalchemy.orm import aliased
 
@@ -73,6 +73,7 @@ class ItemUpdateIn(BaseModel):
 
 
 class ItemOut(BaseModel):
+    matches_filter: bool = True
     id: int
     name: str
     brand: Optional[str] = None
@@ -153,15 +154,7 @@ def search_items_for_billing(
             stmt = stmt.where(or_(*terms))
 
         if category_id is not None:
-            stmt = stmt.where(or_(
-                Item.category_id == category_id,
-                exists(select(Product.id).where(Product.id == Item.product_id, Product.category_id == category_id)),
-                exists(
-                    select(InventoryLot.id)
-                    .join(Product, Product.id == InventoryLot.product_id)
-                    .where(InventoryLot.legacy_item_id == Item.id, Product.category_id == category_id)
-                ),
-            ))
+            stmt = stmt.where(inventory_category(Item) == category_id)
 
         total = session.exec(select(func.count()).select_from(stmt.subquery())).one()
         items = session.exec(stmt.order_by(Item.name, Item.id).limit(limit).offset(offset)).all()
@@ -295,6 +288,7 @@ class ItemGroupBatchOut(BaseModel):
 
 
 class ItemGroupOut(BaseModel):
+    category_name: Optional[str] = None
     key: str
     name: str
     brand: Optional[str] = None
@@ -494,10 +488,10 @@ def _brand_key(value: Optional[str]) -> str:
     return " ".join(str(value or "").strip().split()).lower()
 
 
-def _same_group_stmt(name: Optional[str], brand: Optional[str]):
+def _same_group_stmt(name: Optional[str], brand: Optional[str], category_id):
     n = _norm_str(name) or ""
     b = _norm_str(brand)
-    stmt = select(Item).where(func.lower(Item.name) == func.lower(n))
+    stmt = select(Item).where(func.lower(Item.name) == func.lower(n), inventory_category(Item) == category_id)
     if b is None:
         stmt = stmt.where(or_(Item.brand.is_(None), func.trim(Item.brand) == ""))
     else:
@@ -505,8 +499,8 @@ def _same_group_stmt(name: Optional[str], brand: Optional[str]):
     return stmt
 
 
-def _group_key(name: Optional[str], brand: Optional[str]) -> str:
-    return f"{_item_name_key(name)}__{_brand_key(brand)}"
+def _group_key(name: Optional[str], brand: Optional[str], category_id=None) -> str:
+    return repr((_item_name_key(name), _brand_key(brand), category_id))
 
 
 def _apply_default_visibility(stmt):
@@ -514,9 +508,9 @@ def _apply_default_visibility(stmt):
     peer_name_key = func.lower(func.trim(func.coalesce(peer.name, "")))
     peer_brand_key = func.lower(func.trim(func.coalesce(peer.brand, "")))
     active_groups = (
-        select(peer_name_key.label("name_key"), peer_brand_key.label("brand_key"))
+        select(peer_name_key.label("name_key"), peer_brand_key.label("brand_key"), inventory_category(peer).label("category"))
         .where(or_(peer.is_archived == False, peer.is_archived.is_(None)))  # noqa: E712
-        .group_by(peer_name_key, peer_brand_key)
+        .distinct()
         .cte("visible_inventory_groups")
     )
     item_name_key = func.lower(func.trim(func.coalesce(Item.name, "")))
@@ -524,36 +518,10 @@ def _apply_default_visibility(stmt):
     visible_row = or_(Item.is_archived == False, Item.is_archived.is_(None))  # noqa: E712
     return stmt.outerjoin(
         active_groups,
-        and_(active_groups.c.name_key == item_name_key, active_groups.c.brand_key == item_brand_key),
+        and_(active_groups.c.name_key == item_name_key, active_groups.c.brand_key == item_brand_key,
+             active_groups.c.category == inventory_category(Item)),
     ).where(
         or_(visible_row, active_groups.c.name_key.is_(None))
-    )
-
-
-def _dashboard_visible_rows_statement():
-    """Select the small dashboard projection without a per-row correlated lookup."""
-    name_key = func.lower(func.trim(func.coalesce(Item.name, "")))
-    brand_key = func.lower(func.trim(func.coalesce(Item.brand, "")))
-    active_groups = (
-        select(name_key.label("name_key"), brand_key.label("brand_key"))
-        .where(or_(Item.is_archived == False, Item.is_archived.is_(None)))  # noqa: E712
-        .group_by(name_key, brand_key)
-        .cte("active_inventory_groups")
-    )
-
-    item_is_active = or_(Item.is_archived == False, Item.is_archived.is_(None))  # noqa: E712
-    return (
-        select(Item.name, Item.brand, Item.stock, Item.expiry_date)
-        .outerjoin(
-            active_groups,
-            and_(
-                active_groups.c.name_key == name_key,
-                active_groups.c.brand_key == brand_key,
-            ),
-        )
-        # Keep active batches. For a fully archived product group, preserve all its
-        # archived batches so sold-out product types remain represented.
-        .where(or_(item_is_active, active_groups.c.name_key.is_(None)))
     )
 
 
@@ -583,6 +551,7 @@ def _attach_lot_metadata(session, items: List[Item]) -> None:
         select(InventoryLot, Product)
         .join(Product, Product.id == InventoryLot.product_id)
         .where(InventoryLot.legacy_item_id.in_(item_ids))
+        .order_by(InventoryLot.id)
     ).all()
     lot_by_item = {int(lot.legacy_item_id): (lot, product) for lot, product in rows if lot.legacy_item_id is not None}
     product_by_id: Dict[int, Product] = {}
@@ -633,20 +602,30 @@ def _attach_category_names(session, items: List[Item]) -> None:
             object.__setattr__(item, "category_name", names_by_id.get(int(category_id)))
 
 
-def _load_group_batches(session, *, name: Optional[str], brand: Optional[str]) -> Tuple[str, Optional[str], List[Item]]:
+def _inventory_identities(session, *extra):
+    return session.execute(
+        select(Item.id, Item.name, Item.brand, inventory_category(Item), Item.is_archived, *extra)
+    )
+
+
+def _load_group_batches(session, *, name: Optional[str], brand: Optional[str], category_id=None) -> Tuple[str, Optional[str], List[Item]]:
     n = _norm_str(name)
     if not n:
         raise HTTPException(status_code=400, detail="name is required")
 
     b = _norm_str(brand)
-    stmt = select(Item)
-    if b is None:
-        stmt = stmt.where(or_(Item.brand.is_(None), func.trim(Item.brand) == ""))
-    else:
-        stmt = stmt.where(func.lower(func.coalesce(Item.brand, "")) == b.lower())
-    candidates = session.exec(stmt).all()
-    wanted_key = _item_name_key(n)
-    batches = [row for row in candidates if _item_name_key(row.name) == wanted_key]
+    wanted = _group_key(n, b)
+    ids = []
+    categories = set()
+    for item_id, title, maker, category, _ in _inventory_identities(session):
+        if category_id is not None and category != category_id:
+            continue
+        if _group_key(title, maker) == wanted:
+            ids.append(item_id)
+            categories.add(category)
+    if len(categories) > 1:
+        raise HTTPException(status_code=409, detail="Multiple categories match. Open the product from Inventory.")
+    batches = session.exec(select(Item).where(Item.id.in_(ids))).all()
     batches.sort(
         key=lambda row: (
             str(getattr(row, "expiry_date", None) or "9999-12-31"),
@@ -1169,8 +1148,9 @@ def _build_group_summary(
     item_id: Optional[int],
     from_date: Optional[str],
     to_date: Optional[str],
+    category_id=None,
 ) -> StockLedgerSummaryOut:
-    n, b, batches = _load_group_batches(session, name=name, brand=brand)
+    n, b, batches = _load_group_batches(session, name=name, brand=brand, category_id=category_id)
     all_item_ids = [int(batch.id) for batch in batches]
     if item_id is not None and int(item_id) not in all_item_ids:
         raise HTTPException(status_code=404, detail="Batch does not belong to this product group")
@@ -1245,7 +1225,7 @@ def _build_group_summary(
     ).one()
 
     return StockLedgerSummaryOut(
-        key=_group_key(n, b),
+        key=_group_key(n, b, category_id),
         name=str(target_batches[0].name),
         brand=getattr(target_batches[0], "brand", None),
         item_ids=item_ids,
@@ -1274,7 +1254,8 @@ def dashboard_stats(
     expiry_window_days: int = Query(60, ge=0),
 ) -> InventoryDashboardStatsOut:
     with get_session() as session:
-        rows = session.exec(_dashboard_visible_rows_statement()).all()
+        rows = _inventory_identities(session, Item.stock, Item.expiry_date).all()
+        active = {_group_key(n, b, c) for _, n, b, c, hidden, _, _ in rows if not hidden}
 
         groups: Dict[str, Dict[str, Any]] = {}
         total_qty = 0
@@ -1282,15 +1263,17 @@ def dashboard_stats(
         expiring_soon_count = 0
         expired_count = 0
 
-        for name_raw, brand_raw, stock_raw, expiry_value in rows:
+        for _, name_raw, brand_raw, category, hidden, stock_raw, expiry_value in rows:
             name = str(name_raw or "").strip()
             brand = str(brand_raw or "").strip()
             if not name:
                 continue
 
             stock = int(stock_raw or 0)
+            key = _group_key(name, brand, category)
+            if hidden and key in active:
+                continue
             total_qty += stock
-            key = f"{name.lower()}|{brand.lower()}"
             if key not in groups:
                 groups[key] = {"stock": 0}
             groups[key]["stock"] = int(groups[key]["stock"] or 0) + stock
@@ -1353,7 +1336,7 @@ def list_items(
     # Fast path for interactive lists/autocompletes. These screens search item
     # identity fields; they must not scan the ever-growing stock ledger.
     lookup_only: bool = Query(False, description="Skip stock-movement text search and movement metadata"),
-    grouped: bool = Query(False, description="Paginate inventory by name and brand group, returning all matching batches for each group"),
+    grouped: bool = Query(False, description="Paginate inventory by name, brand and category, returning all batches of each matching group"),
 
     # ✅ NEW
     include_archived: bool = Query(False, description="If true, include archived batches"),
@@ -1363,7 +1346,7 @@ def list_items(
 
         # ✅ hide archived by default, but keep at least one row visible per (name+brand) group.
         # This prevents fully sold-out groups from disappearing when every batch became archived.
-        if not include_archived:
+        if not grouped and not include_archived:
             base_stmt = _apply_default_visibility(base_stmt)
 
         if q:
@@ -1421,35 +1404,15 @@ def list_items(
             if numeric_search_id is not None:
                 item_search_terms.append(Item.id == numeric_search_id)
 
-            base_stmt = base_stmt.where(
-                or_(*item_search_terms)
-            )
+            if not grouped:
+                base_stmt = base_stmt.where(or_(*item_search_terms))
         if rack_number is not None:
             base_stmt = base_stmt.where(Item.rack_number == rack_number)
-        if brand:
+        if brand and not grouped:
             base_stmt = base_stmt.where(func.lower(func.coalesce(Item.brand, "")) == brand.strip().lower())
-        if category_id is not None:
-            product_category_exists = exists(
-                select(Product.id).where(
-                    Product.id == Item.product_id,
-                    Product.category_id == category_id,
-                )
-            )
-            lot_product_category_exists = exists(
-                select(InventoryLot.id)
-                .join(Product, Product.id == InventoryLot.product_id)
-                .where(
-                    InventoryLot.legacy_item_id == Item.id,
-                    Product.category_id == category_id,
-                )
-            )
-            base_stmt = base_stmt.where(
-                or_(
-                    Item.category_id == category_id,
-                    product_category_exists,
-                    lot_product_category_exists,
-                )
-            )
+        if category_id is not None and not grouped:
+            base_stmt = base_stmt.where(inventory_category(Item) == category_id)
+
         if missing_expiry:
             base_stmt = base_stmt.where(func.trim(func.coalesce(Item.expiry_date, "")) == "")
         if incoming_from:
@@ -1492,7 +1455,7 @@ def list_items(
                 )
             )
         # If ONLY q is present (client didn't pass limit/offset), return ALL matches
-        if q and limit is None and offset is None:
+        if not grouped and q and limit is None and offset is None:
             stmt = base_stmt.order_by(Item.name, Item.id)
             items = session.exec(stmt).all()
             if not lookup_only:
@@ -1502,41 +1465,55 @@ def list_items(
             total = len(items)
             return {"items": items, "total": total, "next_offset": None}
 
-        # The inventory table groups batches by name + brand in the UI. When
-        # requested, page those groups first and then fetch every matching batch
+        # The inventory table groups batches by name + brand + category in the UI. When
+        # requested, page those groups first and then fetch every batch
         # in the selected groups. Paging Item rows first can split a group across
         # pages and produce partial stock/expiry/MRP summaries.
         page_limit = limit if limit is not None else 500
         page_offset = offset if offset is not None else 0
 
         if grouped:
-            # Use the same canonical key as _group_key / the UI (including
-            # unit-spacing normalization). SQL-only trim/lower grouping would
-            # split names such as "125 g" and "125g" that the UI combines.
-            # Use SQLAlchemy's execute() here: SQLModel's exec() scalarizes
-            # multi-column selects to the first column, which loses name/brand.
-            candidate_rows = session.execute(
-                base_stmt.with_only_columns(
-                    Item.id,
-                    Item.name,
-                    Item.brand,
-                    maintain_column_froms=True,
-                )
-            ).all()
-            ids_by_group: Dict[str, List[int]] = defaultdict(list)
-            for item_id, item_name, item_brand in candidate_rows:
-                if item_id is not None:
-                    ids_by_group[_group_key(item_name, item_brand)].append(int(item_id))
+            # Resolve category and visibility before pagination. Batches from
+            # another category must never hide or contribute to this product.
+            search_key = _item_name_key(q)
+            candidates = None
+            if q:
+                candidates = {
+                    item_id for item_id, title, matched in session.execute(
+                        base_stmt.with_only_columns(Item.id, Item.name, or_(*item_search_terms))
+                    )
+                    if matched or search_key in _item_name_key(title)
+                }
+            elif rack_number is not None or missing_expiry or incoming_from or created_from:
+                candidates = set(session.execute(base_stmt.with_only_columns(Item.id)).scalars())
+            ids_by_group = defaultdict(list)
+            archived = set()
+            wanted_brand = _brand_key(brand)
+            for item_id, title, maker, category, hidden in _inventory_identities(session):
+                if category_id is not None and category != category_id:
+                    continue
+                if brand and _brand_key(maker) != wanted_brand:
+                    continue
+                key = (_item_name_key(title), _brand_key(maker), category)
+                ids_by_group[key].append(item_id)
+                if hidden:
+                    archived.add(item_id)
 
-            ordered_group_keys = sorted(ids_by_group)
+            matching_ids = set()
+            ordered_group_keys = []
+            for key, ids in ids_by_group.items():
+                visible = set(ids) - archived if not include_archived else set(ids)
+                matches = (visible or ids) if candidates is None else candidates.intersection(visible or ids)
+                if matches:
+                    matching_ids.update(matches)
+                    ordered_group_keys.append(key)
+            ordered_group_keys.sort()
             total = len(ordered_group_keys)
             selected_keys = ordered_group_keys[page_offset : page_offset + page_limit]
             selected_ids = [item_id for key in selected_keys for item_id in ids_by_group[key]]
-            if selected_ids:
-                page_stmt = base_stmt.where(Item.id.in_(selected_ids)).order_by(Item.name, Item.id)
-                items = session.exec(page_stmt).all()
-            else:
-                items = []
+            items = session.exec(select(Item).where(Item.id.in_(selected_ids)).order_by(Item.name, Item.id)).all()
+            for item in items:
+                object.__setattr__(item, "matches_filter", item.id in matching_ids)
 
             if not lookup_only:
                 _attach_last_incoming(session, items)
@@ -1598,19 +1575,7 @@ def list_incoming_stock_entries(
             stmt = stmt.where(movement_ts >= f"{from_date}T00:00:00")
 
         if category_id is not None:
-            product_lot_item_ids = (
-                select(InventoryLot.legacy_item_id)
-                .join(Product, Product.id == InventoryLot.product_id)
-                .where(Product.category_id == category_id)
-                .where(InventoryLot.legacy_item_id.is_not(None))
-            )
-            stmt = stmt.outerjoin(Product, Product.id == Item.product_id).where(
-                or_(
-                    Item.category_id == category_id,
-                    Product.category_id == category_id,
-                    Item.id.in_(product_lot_item_ids),
-                )
-            )
+            stmt = stmt.where(inventory_category(Item) == category_id)
 
         if q:
             search_text = q.strip()
@@ -1713,16 +1678,19 @@ def list_incoming_stock_entries(
 def get_item_group(
     name: str = Query(..., description="Item name (exact match, case-insensitive)"),
     brand: Optional[str] = Query(None, description="Brand (case-insensitive); pass empty for None"),
+    category_id: Optional[int] = None,
 ):
     with get_session() as session:
-        n, b, batches = _load_group_batches(session, name=name, brand=brand)
+        n, b, batches = _load_group_batches(session, name=name, brand=brand, category_id=category_id)
         _attach_lot_metadata(session, batches)
         expiry_dates = [str(batch.expiry_date) for batch in batches if getattr(batch, "expiry_date", None)]
         mrp_values = [float(batch.mrp or 0) for batch in batches]
         rack_numbers = sorted({int(batch.rack_number or 0) for batch in batches})
 
+        _attach_category_names(session, batches)
         return ItemGroupOut(
-            key=_group_key(n, b),
+            category_name=getattr(batches[0], "category_name", None),
+            key=_group_key(n, b, category_id),
             name=str(batches[0].name),
             brand=getattr(batches[0], "brand", None),
             total_stock=sum(int(batch.stock or 0) for batch in batches),
@@ -1766,12 +1734,14 @@ def get_item_group_summary(
     item_id: Optional[int] = Query(None, description="Optional batch id inside this product group"),
     from_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     to_date: Optional[str] = Query(None, description="YYYY-MM-DD (inclusive)"),
+    category_id: Optional[int] = None,
 ):
     with get_session() as session:
         return _build_group_summary(
             session,
             name=name,
             brand=brand,
+            category_id=category_id,
             item_id=item_id,
             from_date=from_date,
             to_date=to_date,
@@ -1787,9 +1757,10 @@ def group_ledger(
     from_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     to_date: Optional[str] = Query(None, description="YYYY-MM-DD (inclusive)"),
     reason: Optional[str] = Query(None, description="Filter by reason"),
+    category_id: Optional[int] = None,
 ):
     with get_session() as session:
-        n, b, batches = _load_group_batches(session, name=name, brand=brand)
+        n, b, batches = _load_group_batches(session, name=name, brand=brand, category_id=category_id)
 
         all_item_ids = [int(x.id) for x in batches]
         if item_id is not None and int(item_id) not in all_item_ids:
@@ -1801,7 +1772,7 @@ def group_ledger(
         items_by_id = {int(x.id): x for x in ledger_batches}
 
         current_stock = sum(int(x.stock or 0) for x in ledger_batches)
-        key = _group_key(n, b)
+        key = _group_key(n, b, category_id)
 
         movement_ts = _stock_movement_effective_ts_expr()
         stmt = (
@@ -2411,8 +2382,9 @@ def _round2(value: Any) -> float:
     return round(float(value or 0) + 1e-9, 2)
 
 
-def _club_group_key(item: Item) -> Tuple[str, str]:
-    return (_club_name_key(item.name), _brand_key(item.brand))
+def _club_group_key(session, item: Item) -> Tuple[str, str, int]:
+    category = session.exec(select(inventory_category(Item)).where(Item.id == item.id)).one()
+    return (_club_name_key(item.name), _brand_key(item.brand), category)
 
 
 def _date_part(value: Optional[str]) -> str:
@@ -2490,8 +2462,8 @@ def club_purchase_batch_to_opening(payload: OpeningClubIn) -> OpeningClubOut:
         target = session.get(Item, int(payload.target_item_id))
         if not source or not target:
             raise HTTPException(status_code=404, detail="Source or target batch not found")
-        if _club_group_key(source) != _club_group_key(target):
-            raise HTTPException(status_code=400, detail="Source and OP batch must be the same product and brand")
+        if _club_group_key(session, source) != _club_group_key(session, target):
+            raise HTTPException(status_code=400, detail="Source and OP batch must be the same product, brand and category")
 
         source_active_purchase_refs = _active_purchase_refs_for_item(session, int(source.id))
         target_active_purchase_refs = _active_purchase_refs_for_item(session, int(target.id))
@@ -3342,7 +3314,7 @@ def club_purchase_batch_to_opening(payload: OpeningClubIn) -> OpeningClubOut:
             candidate_records: List[Dict[str, Any]] = []
             for candidate_item, candidate_purchase in same_purchase_refs:
                 candidate_target = session.get(Item, int(candidate_item.inventory_item_id or 0))
-                if not candidate_target or _club_group_key(candidate_target) != _club_group_key(source):
+                if not candidate_target or _club_group_key(session, candidate_target) != _club_group_key(session, source):
                     continue
                 if str(candidate_item.expiry_date or "") != str(source.expiry_date or ""):
                     continue
@@ -4835,8 +4807,7 @@ def create_item(
             )
             session.add(item)
             apply_archive_rules(session, item)
-            session.commit()
-            session.refresh(item)
+            session.flush()
 
             product = session.get(Product, int(product_id)) if product_id is not None else None
             ensure_lot_for_inventory_item(
@@ -4846,28 +4817,22 @@ def create_item(
                 conversion_qty=source_conversion_qty,
                 ts=ts,
             )
+            if int(item.stock or 0) != 0:
+                add_movement(
+                    session,
+                    item_id=item.id,
+                    delta=int(item.stock),
+                    reason="INVENTORY_ADD",
+                    ref_type="ITEM_COPY" if source_item_id is not None else "ITEM_CREATE",
+                    ref_id=source_item_id if source_item_id is not None else item.id,
+                    note=(
+                        f"Separate inventory add copied from batch #{source_item_id}"
+                        if source_item_id is not None
+                        else "Manual inventory add"
+                    ),
+                )
             session.commit()
             session.refresh(item)
-
-            if int(item.stock or 0) != 0:
-                try:
-                    add_movement(
-                        session,
-                        item_id=item.id,
-                        delta=int(item.stock),
-                        reason="INVENTORY_ADD",
-                        ref_type="ITEM_COPY" if source_item_id is not None else "ITEM_CREATE",
-                        ref_id=source_item_id if source_item_id is not None else item.id,
-                        note=(
-                            f"Separate inventory add copied from batch #{source_item_id}"
-                            if source_item_id is not None
-                            else "Manual inventory add"
-                        ),
-                    )
-                    session.commit()
-                except Exception as e:
-                    session.rollback()
-                    logger.exception("Ledger insert failed (ignored). Error: %s", e)
 
             _attach_last_incoming(session, [item])
             _attach_lot_metadata(session, [item])
@@ -4877,7 +4842,8 @@ def create_item(
             raise
         except Exception as e:
             session.rollback()
-            raise HTTPException(status_code=500, detail=f"Failed to create item: {e}")
+            logging.getLogger(__name__).exception("Failed to create item")
+            raise HTTPException(status_code=500, detail="Failed to create item") from e
 
 
 @router.patch("/{item_id}", response_model=ItemOut)
@@ -4887,6 +4853,7 @@ def update_item(item_id: int, payload: ItemUpdateIn):
         if not item:
             raise HTTPException(status_code=404, detail="Item not found")
 
+        old_category = session.exec(select(inventory_category(Item)).where(Item.id == item.id)).one()
         old_name = item.name
         old_brand = item.brand
 
@@ -4969,8 +4936,8 @@ def update_item(item_id: int, payload: ItemUpdateIn):
         old_brand_norm = _norm_str(old_brand)
         new_name_norm = _norm_str(item.name) or ""
         new_brand_norm = _norm_str(item.brand)
-        if old_name_norm != new_name_norm or old_brand_norm != new_brand_norm:
-            old_peer = session.exec(_same_group_stmt(old_name, old_brand).limit(1)).first()
+        if old_name_norm != new_name_norm or old_brand_norm != new_brand_norm or "category_id" in data:
+            old_peer = session.exec(_same_group_stmt(old_name, old_brand, old_category).limit(1)).first()
             if old_peer:
                 apply_archive_rules(session, old_peer)
 
@@ -5042,7 +5009,8 @@ def adjust_stock(
             raise
         except Exception as e:
             session.rollback()
-            raise HTTPException(status_code=500, detail=f"Adjust stock failed: {e}")
+            logging.getLogger(__name__).exception("Adjust stock failed")
+            raise HTTPException(status_code=500, detail="Adjust stock failed") from e
 
 
 @router.get("/{item_id}/ledger", response_model=StockLedgerPageOut)

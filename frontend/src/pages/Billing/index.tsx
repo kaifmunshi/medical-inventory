@@ -1,3 +1,10 @@
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import BillPaymentsPanel from '../../components/billing/BillPaymentsPanel'
+import { useUserSession } from '../../components/session/UserSessionProvider'
+import { editDraft, editLineTotal, billItemsMatchPayload, billIsCreditLike, isPastFinancialYear } from './editDraft'
+import { billingGroupKey } from '../../lib/inventoryIdentity'
+import { requestError } from '../../lib/requestError'
+import type { RequestError } from '../../lib/requestError'
 // F:\medical-inventory\frontend\src\pages\Billing\index.tsx
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -27,7 +34,7 @@ import WarningAmberIcon from '@mui/icons-material/WarningAmber'
 
 import ItemPicker from '../../components/billing/ItemPicker'
 import BillSupplyPrintButton from '../../components/billing/BillSupplyPrintButton'
-import { createBill, type Bill } from '../../services/billing'
+import { createBill, getBill, mapBillCustomer, updateBill, type Bill } from '../../services/billing'
 import { createCustomer, fetchCustomers } from '../../services/customers'
 import type { Customer } from '../../lib/types'
 import { listBillingItemsPage } from '../../services/inventory'
@@ -35,8 +42,12 @@ import { openPack } from '../../services/lots'
 import { fetchCategories } from '../../services/products'
 import { PRODUCT_SEARCH_DEBOUNCE_MS, PRODUCT_SEARCH_MIN_CHARS, PRODUCT_SEARCH_PROMPT } from '../../lib/constants'
 import { useToast } from '../../components/ui/Toaster'
+import { invalidateFinancialQueries } from '../../lib/financialQueries'
 
 interface CartRow {
+  persisted_quantity?: number
+  persisted_unit_price?: number
+  persisted_line_total?: number
   item_id: number
   name: string
   category_id?: number | null
@@ -73,13 +84,6 @@ function toIsoDateOnly(exp?: string | null) {
   return s.length > 10 ? s.slice(0, 10) : s
 }
 
-function buildGroupKey(it: any) {
-  const name = String(it?.name ?? '').trim().toLowerCase()
-  const brand = String(it?.brand ?? '').trim().toLowerCase()
-  const kind = it?.is_loose_stock ? 'loose' : 'pack'
-  if (it?.loose_sale_enabled || it?.is_loose_stock) return `${name}__${brand}__${kind}__${it?.id}`
-  return `${name}__${brand}__${kind}`
-}
 
 function usesUnitSplit(it: any) {
   return Boolean(it?.loose_sale_enabled || it?.is_loose_stock)
@@ -143,6 +147,7 @@ function findOpenedLooseItem(rows: any[], parent: any, looseItemId?: number | nu
     Boolean(row?.is_loose_stock) &&
     Number(row?.stock || 0) > 0 &&
     String(row?.name || '').trim().toLowerCase() === nameKey &&
+    Number(row?.category_id ?? 0) === Number(parent?.category_id ?? 0) &&
     String(row?.brand || '').trim().toLowerCase() === brandKey
   )) || null
 }
@@ -221,10 +226,42 @@ function money(n: number | string | undefined | null) {
 }
 
 export default function Billing() {
+  const [params] = useSearchParams()
+  const navigate = useNavigate()
+  const location = useLocation()
+  const raw = params.get('edit')
+  const id = Number(raw)
+  const valid = Number.isSafeInteger(id) && id > 0
+  const query = useQuery({
+    queryKey: ['billing-edit', id],
+    enabled: raw != null && valid,
+    queryFn: () => getBill(id),
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    refetchOnMount: 'always',
+    retry: false,
+  })
+  const back = () => location.state?.fromBillDetail ? navigate(-1) : navigate('/billing', { replace: true })
+  if (raw == null) return <BillForm key="new" />
+  if (valid && query.isFetching) return <Typography>Loading bill…</Typography>
+  if (!valid || query.isError || !query.data || query.data.id !== id || query.data.is_deleted) {
+    return <Alert severity="error" action={<Button onClick={back}>Back</Button>}>This bill could not be opened for editing.</Alert>
+  }
+  return <BillForm key={`${id}-${query.dataUpdatedAt}`} bill={query.data} onBack={back} />
+}
+
+function BillForm({ bill, onBack }: { bill?: Bill; onBack?: () => void }) {
+  const draft = useMemo(() => bill ? editDraft(bill) : null, [bill])
+  const { currentUser } = useUserSession()
+  const [oldBillPasswordOpen, setOldBillPasswordOpen] = useState(false)
+  const [oldBillPassword, setOldBillPassword] = useState('')
+  const returned = Number(bill?.credit_return_total || 0)
+
   const toast = useToast()
   const queryClient = useQueryClient()
 
-  const [rows, setRows] = useState<CartRow[]>(normalizeRows(createEmptyRows(5)))
+  const initialRows = useMemo(() => normalizeRows(draft?.rows ?? createEmptyRows(5)), [draft])
+  const [rows, setRows] = useState<CartRow[]>(initialRows)
   const reservedStockByBatch = useMemo(() => {
     const reserved: Record<string, number> = {}
     for (const row of rows) {
@@ -249,23 +286,23 @@ export default function Billing() {
 
   const [tax, setTax] = useState(0)
   const [customerQ, setCustomerQ] = useState('')
-  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(draft?.customer ?? null)
   const [addCustomerOpen, setAddCustomerOpen] = useState(false)
   const [newCustomerName, setNewCustomerName] = useState('')
   const [newCustomerPhone, setNewCustomerPhone] = useState('')
   const [newCustomerAddress, setNewCustomerAddress] = useState('')
 
-  const [mode, setMode] = useState<'cash' | 'online' | 'split' | 'credit'>('cash')
+  const [mode, setMode] = useState<'cash' | 'online' | 'split' | 'credit'>(draft?.mode ?? 'cash')
   const [splitCombination, setSplitCombination] = useState<'cash-online' | 'cash-credit' | 'online-credit' | 'cash-online-credit'>(
-    'cash-online'
+    draft?.splitCombination ?? 'cash-online'
   )
-  const [cash, setCash] = useState<number | ''>('')
-  const [online, setOnline] = useState<number | ''>('')
+  const [cash, setCash] = useState<number | ''>(bill?.payment_cash || '')
+  const [online, setOnline] = useState<number | ''>(bill?.payment_online || '')
 
-  const [notes, setNotes] = useState('')
-  const [billDateTime, setBillDateTime] = useState<string>(nowLocalDateInput())
-  const [finalAmount, setFinalAmount] = useState<number>(0)
-  const [finalManuallyEdited, setFinalManuallyEdited] = useState(false)
+  const [notes, setNotes] = useState(draft?.notes ?? '')
+  const [billDateTime, setBillDateTime] = useState<string>(draft?.date ?? nowLocalDateInput())
+  const [finalAmount, setFinalAmount] = useState<number>(draft?.total ?? 0)
+  const [finalManuallyEdited, setFinalManuallyEdited] = useState(Boolean(bill))
   const manualFinalRowSyncRef = useRef(false)
   const [paymentAutoFilledOnce, setPaymentAutoFilledOnce] = useState(false)
   const [paymentManuallyEdited, setPaymentManuallyEdited] = useState(false)
@@ -325,7 +362,8 @@ export default function Billing() {
           activeGridCategoryId != null ? { category_id: Number(activeGridCategoryId) } : undefined,
           { signal },
         )
-      } catch (err: any) {
+      } catch (caught) {
+        const err = requestError(caught)
         if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError') throw err
         const msg = err?.response?.data?.detail || err?.message || 'Failed to load products'
         toast.push(String(msg), 'error')
@@ -345,15 +383,15 @@ export default function Billing() {
   })
   const customerOptionsWithSelected = useMemo(() => {
     if (!selectedCustomer) return customerOptions
-    const hasSelected = customerOptions.some((c: any) => Number(c?.id) === Number(selectedCustomer.id))
+    const hasSelected = customerOptions.some((c) => Number(c?.id) === Number(selectedCustomer.id))
     return hasSelected ? customerOptions : [selectedCustomer, ...customerOptions]
   }, [customerOptions, selectedCustomer])
   const inventoryItemsSorted = useMemo(() => {
-    const all = [...(inventoryItems as any[])]
+    const all = inventoryItems.map((item) => draft ? { ...item, stock: item.stock + (draft.original[item.id] || 0) } : item)
     const byGroup = new Map<string, any[]>()
 
     for (const it of all) {
-      const key = buildGroupKey(it)
+      const key = billingGroupKey(it)
       const arr = byGroup.get(key) ?? []
       arr.push(it)
       byGroup.set(key, arr)
@@ -389,7 +427,7 @@ export default function Billing() {
       return da.localeCompare(db)
     })
     return out
-  }, [inventoryItems])
+  }, [inventoryItems, draft])
   const mAddCustomer = useMutation({
     mutationFn: createCustomer,
     onSuccess: (created) => {
@@ -403,7 +441,7 @@ export default function Billing() {
       queryClient.invalidateQueries({ queryKey: ['customers'] })
       toast.push('Customer added.', 'success')
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Failed to add customer'
       toast.push(String(msg), 'error')
     },
@@ -441,7 +479,7 @@ export default function Billing() {
         toast.push(`Opened ${packs} parent unit(s). Search again and select the loose row.`, 'success')
       }
     },
-    onError: (err: any) => {
+    onError: (err: RequestError) => {
       const msg = err?.response?.data?.detail || err?.message || 'Could not open parent unit'
       toast.push(String(msg), 'error')
     },
@@ -509,7 +547,7 @@ export default function Billing() {
       .reduce((s, r) => s + Number(r.quantity || 0) * Number(r.mrp || 0), 0)
     const lineTotal = rows
       .filter((r) => Number(r.item_id) > 0)
-      .reduce((s, r) => s + Number(r.quantity || 0) * Number(r.custom_unit_price || 0), 0)
+      .reduce((s, r) => s + editLineTotal(r), 0)
     const discount = Math.max(0, subtotal - lineTotal)
     const taxAmount = lineTotal * (Number(tax) || 0) / 100
     return {
@@ -524,7 +562,7 @@ export default function Billing() {
     () =>
       rows
         .filter((r) => Number(r.item_id) > 0)
-        .reduce((s, r) => s + Number(r.quantity || 0) * Number(r.custom_unit_price || 0), 0),
+        .reduce((s, r) => s + editLineTotal(r), 0),
     [rows]
   )
 
@@ -542,6 +580,7 @@ export default function Billing() {
     // that internally-triggered row update as a new cart edit: some quantity
     // combinations cannot represent every paise using two-decimal unit prices,
     // while the submitted final amount and backend line allocation still can.
+    if (draft && rows === initialRows) return
     if (manualFinalRowSyncRef.current) {
       manualFinalRowSyncRef.current = false
       return
@@ -560,7 +599,7 @@ export default function Billing() {
       if (active.length === 0) return prev
 
       const currentLineTotal = round2(
-        active.reduce((s, { r }) => s + Number(r.quantity || 0) * Number(r.custom_unit_price || 0), 0)
+        active.reduce((s, { r }) => s + editLineTotal(r), 0)
       )
       const mrpLineTotal = round2(
         active.reduce((s, { r }) => s + Number(r.quantity || 0) * Number(r.mrp || 0), 0)
@@ -633,7 +672,8 @@ export default function Billing() {
     return round2(Math.max(0, Number(x || 0) - 10))
   }
 
-  const chosenFinal = Number(Number(finalAmount || 0).toFixed(2))
+  const grossFinal = round2(finalAmount)
+  const chosenFinal = round2(Math.max(0, grossFinal - returned))
   const splitCreditAmount = Number(
     (
       splitCombination === 'cash-credit'
@@ -663,11 +703,12 @@ export default function Billing() {
     return `Customer: ${parts.filter(Boolean).join(' | ')}`
   }, [selectedCustomer])
   const effectiveNotes = useMemo(() => {
+    if (bill && draft && selectedCustomer === draft.customer && notes === draft.notes) return bill.notes || ''
     const freeText = String(notes || '').trim()
     if (customerNote && freeText) return `${customerNote}\n${freeText}`
     if (customerNote) return customerNote
     return freeText
-  }, [customerNote, notes])
+  }, [customerNote, notes, bill, draft, selectedCustomer])
 
   const paymentsOk = useMemo(() => {
     const c = Number(cash || 0)
@@ -746,7 +787,7 @@ export default function Billing() {
   }
 
   function syncPaymentFieldsFromFinal(target: number) {
-    const next = round2(Math.max(0, Number(target || 0)))
+    const next = round2(Math.max(0, Number(target || 0) - returned))
     if (mode === 'cash') {
       setCash(next || '')
       setOnline('')
@@ -766,7 +807,7 @@ export default function Billing() {
       nextFinal = Number(cash || 0) + Number(online || 0)
     }
     if (nextFinal === null || nextFinal <= 0) return
-    const safe = round2(nextFinal)
+    const safe = round2(nextFinal + returned)
     setFinalAmount(safe)
     setFinalManuallyEdited(true)
     applyFinalAmountToRows(safe)
@@ -794,7 +835,7 @@ export default function Billing() {
   }
 
   useEffect(() => {
-    if (!paymentAutoFilledOnce || paymentManuallyEdited || finalManuallyEdited) return
+    if ((!paymentAutoFilledOnce && !bill) || paymentManuallyEdited || finalManuallyEdited) return
     syncPaymentFieldsFromFinal(finalByRows)
   }, [finalByRows, finalManuallyEdited, paymentAutoFilledOnce, paymentManuallyEdited])
 
@@ -810,11 +851,14 @@ export default function Billing() {
   const notesOkForCredit = mode !== 'credit' || effectiveNotes.trim().length > 0
 
   const mBill = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (pin?: string) => {
+      if (draft && draft.mode !== mode && !window.confirm(`Change payment mode from ${draft.mode} to ${mode}?`)) {
+        throw new Error('Edit cancelled')
+      }
       // ✅ enforce notes for credit also on submit (backend safety)
       if (mode === 'credit' && effectiveNotes.trim().length === 0) {
         toast.push(
-          'Credit bill cannot be created without notes. Please add customer name/phone and credit details, then try again.',
+          'Credit bill cannot be saved without notes. Please add customer name/phone and credit details, then try again.',
           'warning'
         )
         throw new Error('Notes required for credit')
@@ -825,6 +869,7 @@ export default function Billing() {
           .filter((r) => Number(r.item_id) > 0 && Number(r.quantity) > 0)
           .map((r) => ({
             item_id: r.item_id,
+            ...(bill ? { line_total: editLineTotal(r) } : {}),
             quantity: Number(r.quantity) || 1,
             mrp: Number(r.mrp) || 0,
             custom_unit_price: Number(r.custom_unit_price ?? r.mrp ?? 0),
@@ -835,7 +880,7 @@ export default function Billing() {
         payment_mode: mode,
         payment_cash: Number(cash || 0),
         payment_online: Number(online || 0),
-        final_amount: chosenFinal,
+        final_amount: grossFinal,
         date_time: normalizeDateInput(billDateTime),
         notes: effectiveNotes,
       }
@@ -907,9 +952,32 @@ export default function Billing() {
         }
       }
 
+      if (bill && draft) {
+        if (pin) payload.old_bill_password = pin
+        if (billDateTime === draft.date) payload.date_time = bill.date_time
+        if (!bill.customer_id && !payload.customer_id && bill.party_id) payload.party_id = bill.party_id
+        if (payload.customer_id && !bill.customer_id && !bill.party_id && billIsCreditLike(bill)
+          && billItemsMatchPayload(bill, payload.items) && grossFinal === draft.total
+          && billDateTime === draft.date && mode === draft.mode
+          && round2(Number(cash)) === round2(bill.payment_cash) && round2(Number(online)) === round2(bill.payment_online)) {
+          return mapBillCustomer(bill.id, { customer_id: payload.customer_id, notes: effectiveNotes })
+        }
+        return updateBill(bill.id, payload)
+      }
       return createBill(payload)
     },
     onSuccess: (created) => {
+      void invalidateFinancialQueries(queryClient)
+      for (const root of ['inventory-items', 'inventory-group', 'inventory-group-summary', 'stock-card-product-ledger',
+        'stock-card-batch-ledger', 'stock-card-reconciliation', 'inventory-autocomplete', 'inventory-dashboard-stats', 'dash-inventory-stats', 'dash-inventory', 'billing-grid-items', 'billing-items', 'lots', 'bill-payments-panel',
+        'rpt-stock-items-page', 'rpt-stock-ledger-group', 'dash-cashbook', 'dash-cashbook-history', 'dash-cashbook-history-summary']) {
+        void queryClient.invalidateQueries({ queryKey: [root] })
+      }
+      if (bill) {
+        queryClient.setQueryData(['billing-edit', bill.id], created)
+        toast.push(`Bill #${created.bill_number || bill.id} updated. Ready to print.`, 'success')
+        return
+      }
       setLastCreatedBill(created as Bill)
       setRows(normalizeRows([]))
       setPriceDraftByRow({})
@@ -930,9 +998,9 @@ export default function Billing() {
       setPaymentManuallyEdited(false)
       toast.push('Bill created successfully. Inventory and payment entries were updated.', 'success')
     },
-    onError: (err: any) => {
-      const msg = err?.response?.data?.detail || err?.message || 'Failed to create bill'
-      toast.push(`Could not create bill. Reason: ${msg}`, 'error')
+    onError: (err: RequestError) => {
+      const msg = err?.response?.data?.detail || err?.message || 'Failed to save bill'
+      toast.push(`Could not ${bill ? 'update' : 'create'} bill. Reason: ${msg}`, 'error')
     },
   })
 
@@ -1289,46 +1357,59 @@ export default function Billing() {
   }
 
   // ✅ submit handler with CASH confirm
+  function submitBill() {
+    if (bill && isPastFinancialYear(bill.date_time)) {
+      setOldBillPassword('')
+      setOldBillPasswordOpen(true)
+    } else mBill.mutate(undefined)
+  }
+
+  function confirmOldBillEdit() {
+    if (!oldBillPassword.trim() || mBill.isPending) return
+    setOldBillPasswordOpen(false)
+    mBill.mutate(oldBillPassword.trim())
+  }
+
   const handleCreateBill = () => {
     if (mBill.isPending) return
     if (validLineCount === 0) {
-      toast.push('Add at least one item before creating the bill.', 'warning')
+      toast.push('Add at least one item before saving the bill.', 'warning')
       return
     }
     if (!paymentsOk) {
-      toast.push('Check payment amounts before creating the bill.', 'warning')
+      toast.push('Check payment amounts before saving the bill.', 'warning')
       return
     }
 
     if (!notesOkForCredit) {
       toast.push(
-        'Credit mode requires notes. Please add customer details and credit terms before creating the bill.',
+        'Credit mode requires notes. Please add customer details and credit terms before saving the bill.',
         'warning'
       )
       return
     }
 
-    if (chosenFinal === 0) {
+    if (grossFinal === 0) {
       setZeroFinalConfirmOpen(true)
       return
     }
 
-    if (mode === 'cash' && chosenFinal > 0) {
+    if (!bill && mode === 'cash' && chosenFinal > 0) {
       setCashConfirmOpen(true)
       return
     }
 
-    mBill.mutate()
+    submitBill()
   }
 
   const confirmCashAndSubmit = () => {
     setCashConfirmOpen(false)
-    mBill.mutate()
+    submitBill()
   }
 
   const confirmZeroFinalAndSubmit = () => {
     setZeroFinalConfirmOpen(false)
-    mBill.mutate()
+    submitBill()
   }
 
   // ✅ shared sx: removes number spinners (we'll apply to amount fields only)
@@ -1344,7 +1425,13 @@ export default function Billing() {
 
   return (
     <Stack gap={2}>
-      <Typography variant="h5">Billing</Typography>
+      {bill ? (
+        <Stack direction="row" alignItems="center" gap={2} flexWrap="wrap">
+          <Button onClick={onBack} disabled={mBill.isPending}>Back</Button>
+          <Typography variant="h5" sx={{ flex: 1 }}>Edit Bill #{bill.bill_number || bill.id}</Typography>
+          <BillSupplyPrintButton bill={bill} label="Print Saved Bill" size="medium" disabled={mBill.isPending} />
+        </Stack>
+      ) : <Typography variant="h5">Billing</Typography>}
 
       {lastCreatedBill ? (
         <Paper sx={{ p: 1.5, border: '1px solid', borderColor: 'success.light', bgcolor: 'rgba(46, 125, 50, 0.06)' }}>
@@ -1582,7 +1669,7 @@ export default function Billing() {
                                 {itemKindLabel(option) ? ` - ${itemKindLabel(option)}` : ''}
                               </Typography>
                               <Typography variant="caption" color="text.secondary">
-                                #{option.id} | {option.brand ? `${option.brand} | ` : ''}MRP ₹{Number(option.mrp || 0).toFixed(2)} | Stock {itemStockText({
+                                #{option.id} | {option.category_name ? `${option.category_name} | ` : ''}{option.brand ? `${option.brand} | ` : ''}MRP ₹{Number(option.mrp || 0).toFixed(2)} | Stock {itemStockText({
                                   ...option,
                                   stock: option?._availableStock ?? option?.stock,
                                 })} | Exp {formatExpiry(option.expiry_date)}
@@ -1713,7 +1800,7 @@ export default function Billing() {
                       disabled={Number(r.item_id) <= 0}
                     />
                   </td>
-                  <td>{(Number(r.quantity || 0) * Number(r.custom_unit_price || 0)).toFixed(2)}</td>
+                  <td>{money(editLineTotal(r))}</td>
                   <td>
                     <IconButton color="error" onClick={() => removeRow(i)}>
                       <DeleteIcon />
@@ -1941,9 +2028,10 @@ export default function Billing() {
                 <Button
                   size="small"
                   onClick={() => {
-                    const target = roundNearest10(chosenFinal)
+                    const target = roundNearest10(grossFinal)
                     setFinalAmount(target)
                     setFinalManuallyEdited(true)
+                    syncPaymentFieldsFromFinal(target)
                     applyFinalAmountToRows(target)
                   }}
                 >
@@ -1952,9 +2040,10 @@ export default function Billing() {
                 <Button
                   size="small"
                   onClick={() => {
-                    const target = roundDown10(chosenFinal)
+                    const target = roundDown10(grossFinal)
                     setFinalAmount(target)
                     setFinalManuallyEdited(true)
+                    syncPaymentFieldsFromFinal(target)
                     applyFinalAmountToRows(target)
                   }}
                 >
@@ -1963,9 +2052,10 @@ export default function Billing() {
                 <Button
                   size="small"
                   onClick={() => {
-                    const target = roundUp10(chosenFinal)
+                    const target = roundUp10(grossFinal)
                     setFinalAmount(target)
                     setFinalManuallyEdited(true)
+                    syncPaymentFieldsFromFinal(target)
                     applyFinalAmountToRows(target)
                   }}
                 >
@@ -1999,21 +2089,72 @@ export default function Billing() {
           />
         </Box>
 
+        {returned > 0 && <Alert severity="info">Credit returns ₹{money(returned)} · Amount due ₹{money(chosenFinal)}</Alert>}
         <Box mt={2} textAlign="right">
           <Button
             variant="contained"
             disabled={mBill.isPending}
             onClick={handleCreateBill}
           >
-            Create Bill
+            {bill ? 'Save Changes' : 'Create Bill'}
           </Button>
         </Box>
       </Paper>
 
+      {bill && (
+        <Paper sx={{ p: 2 }}>
+          <Typography variant="subtitle1">Bill Payments · Paid ₹{money(bill.paid_amount)} of ₹{money(bill.total_amount)}</Typography>
+          <BillPaymentsPanel hidePrint bill={bill} onBillUpdated={(updated) => {
+            queryClient.setQueryData(['billing-edit', bill.id], updated)
+            void invalidateFinancialQueries(queryClient)
+          }} />
+        </Paper>
+      )}
+
+      <Dialog
+        open={oldBillPasswordOpen}
+        onClose={() => !mBill.isPending && setOldBillPasswordOpen(false)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Confirm Old Bill Edit</DialogTitle>
+        <DialogContent dividers>
+          <Stack gap={1.5} sx={{ pt: 1 }}>
+            <Typography color="warning.main">
+              This bill belongs to a past financial year. Changing it can affect closed-period records.
+            </Typography>
+            <TextField
+              autoFocus
+              label={currentUser?.name ? `Password for ${currentUser.name}` : 'Password'}
+              type="password"
+              value={oldBillPassword}
+              onChange={(e) => setOldBillPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') confirmOldBillEdit()
+              }}
+              inputProps={{ inputMode: 'numeric', pattern: '[0-9]*', maxLength: 6 }}
+              helperText="Enter your user PIN to continue."
+              fullWidth
+            />
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setOldBillPasswordOpen(false)} disabled={mBill.isPending}>Cancel</Button>
+          <Button variant="contained" color="warning" onClick={confirmOldBillEdit} disabled={mBill.isPending}>
+            Edit Old Bill
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       <ItemPicker
+        stockAdjustmentsByItemId={draft?.original}
         open={pickerOpen}
         onClose={() => setPickerOpen(false)}
-        onPick={addRow}
+        onPick={(item) => addRow({
+          ...item,
+          // The picker already deducted the cart. addRow checks the full batch.
+          stock: Number(item.stock) + (reservedStockByBatch[stockReservationKey(item)] || 0),
+        })}
         reservedByItemId={reservedStockByBatch}
       />
 

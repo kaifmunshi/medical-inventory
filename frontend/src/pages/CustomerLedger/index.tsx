@@ -305,7 +305,13 @@ const receiptGridSx = {
   '& .mode-col': { width: 78 },
   '& .amount-col': { width: 82, textAlign: 'right' },
   '& .allocation-col': { width: 280, whiteSpace: 'normal', overflowWrap: 'anywhere' },
-  '& .action-col': { width: 104, textAlign: 'right' },
+  '& .receipt-allocation': { width: 204 },
+  '& .action-col': { width: 180, textAlign: 'right' },
+  '& .action-col .MuiButton-root': {
+    whiteSpace: 'normal !important',
+    overflowWrap: 'anywhere',
+    lineHeight: 1.4,
+  },
 } as const
 
 type ReceiptHistoryRow = {
@@ -1383,12 +1389,13 @@ export default function CustomerLedgerPage() {
 
   return (
     <Stack gap={2}>
-      <Stack direction={{ xs: 'column', md: 'row' }} justifyContent="space-between" gap={2}>
+      <Stack direction={{ xs: 'column', md: 'row' }} justifyContent="space-between" flexWrap="wrap" gap={2}>
         <Stack direction="row" gap={1} alignItems="center">
           {params.get('return_to') ? <Button size="small" startIcon={<ArrowBackIcon />} onClick={() => navigate(String(params.get('return_to')), { replace: true })}>Back</Button> : null}
           <Typography variant="h5">Customer Ledger</Typography>
         </Stack>
-        <Stack direction={{ xs: 'column', sm: 'row' }} gap={1}>
+        <Stack direction={{ xs: 'column', sm: 'row' }} gap={1} flexWrap="wrap"
+          sx={{ maxWidth: '100%', '& .MuiButton-root': { maxWidth: '100%', overflowWrap: 'anywhere' } }}>
           <Button variant="contained" onClick={openReceiptDialog} disabled={!selectedParty}>
             Record Receipt
           </Button>
@@ -2003,8 +2010,8 @@ export default function CustomerLedgerPage() {
                 <SortableHeader label="Total" sortKey="total" sort={receiptSort} onSort={(key) => setReceiptSort((prev) => nextSort(prev, key))} className="amount-col" />
                 <SortableHeader label="Applied" sortKey="adjusted" sort={receiptSort} onSort={(key) => setReceiptSort((prev) => nextSort(prev, key))} className="amount-col" />
                 <SortableHeader label="Advance" sortKey="onAccount" sort={receiptSort} onSort={(key) => setReceiptSort((prev) => nextSort(prev, key))} className="amount-col" />
-                <th className="allocation-col">Allocation</th>
-                <th className="action-col"></th>
+                <th className="receipt-allocation">Allocation</th>
+                <th className="action-col">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -2057,9 +2064,9 @@ export default function CustomerLedgerPage() {
                         <Typography variant="body2" sx={{ whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{renderBillRefs(receipt.allocation)}</Typography>
                       </td>
                       <td className="action-col">
-                        <Stack direction="row" gap={0.75} justifyContent="flex-end" alignItems="center">
+                        <Stack gap={0.75} alignItems="stretch">
                           {receipt.sourceType === 'party_receipt' && !receipt.isDeleted && refundableForReceipt(receipt) > 0 ? (
-                            <Button size="small" variant="contained" color="warning" onClick={() => openAdvanceReturn(receipt)} disabled={balanceIsLoading || refundAdvanceM.isPending} sx={{ whiteSpace: 'nowrap' }}>
+                            <Button size="small" variant="contained" color="warning" onClick={() => openAdvanceReturn(receipt)} disabled={balanceIsLoading || refundAdvanceM.isPending}>
                               {receipt.mode === 'credit' ? 'Refund Credit' : `Return Rs ${money(refundableForReceipt(receipt))}`}
                             </Button>
                           ) : null}

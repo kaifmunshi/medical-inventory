@@ -251,6 +251,11 @@ export default function Billing() {
 }
 
 function BillForm({ bill, onBack }: { bill?: Bill; onBack?: () => void }) {
+  const formActive = useRef(true)
+  useEffect(() => {
+    formActive.current = true
+    return () => { formActive.current = false }
+  }, [])
   const draft = useMemo(() => bill ? editDraft(bill) : null, [bill])
   const { currentUser } = useUserSession()
   const [oldBillPasswordOpen, setOldBillPasswordOpen] = useState(false)
@@ -975,7 +980,8 @@ function BillForm({ bill, onBack }: { bill?: Bill; onBack?: () => void }) {
       }
       if (bill) {
         queryClient.setQueryData(['billing-edit', bill.id], created)
-        toast.push(`Bill #${created.bill_number || bill.id} updated. Ready to print.`, 'success')
+        toast.push(`Bill #${created.bill_number || bill.id} updated.`, 'success')
+        if (formActive.current) onBack?.()
         return
       }
       setLastCreatedBill(created as Bill)

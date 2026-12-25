@@ -39,11 +39,11 @@ import {
   deletePartyReceipt,
   deleteAdvanceRefund,
   fetchCustomerReturns,
+  fetchClosingBalance,
   fetchDebtorLedger,
   fetchOpenBills,
   fetchLedgerDirectory,
   fetchPartyReceipts,
-  fetchReceiptAdjustments,
   recoverPartyReceipt,
   refundPartyAdvance,
   updatePartyReceipt,
@@ -467,17 +467,10 @@ export default function CustomerLedgerPage() {
     setCustomerEditOpen(true)
   }
 
+  // The directory already synchronized legacy customers and exchange credits.
   const ledgerQ = useQuery<DebtorLedgerRow[], Error>({
     queryKey: ['customer-ledger', selectedParty?.id],
-    queryFn: () => fetchDebtorLedger(Number(selectedParty?.id)),
-    enabled: Boolean(selectedParty?.id),
-    staleTime: 0,
-    refetchOnMount: 'always',
-  })
-
-  const openBillsQ = useQuery<OpenBill[], Error>({
-    queryKey: ['customer-open-bills', selectedParty?.id],
-    queryFn: () => fetchOpenBills(Number(selectedParty?.id)),
+    queryFn: () => fetchDebtorLedger(Number(selectedParty?.id), true),
     enabled: Boolean(selectedParty?.id),
     staleTime: 0,
     refetchOnMount: 'always',
@@ -503,7 +496,7 @@ export default function CustomerLedgerPage() {
 
   const returnsQ = useQuery<CustomerReturnLedgerRow[], Error>({
     queryKey: ['customer-returns', selectedParty?.id],
-    queryFn: () => fetchCustomerReturns(Number(selectedParty?.id)),
+    queryFn: () => fetchCustomerReturns(Number(selectedParty?.id), true),
     enabled: Boolean(selectedParty?.id),
   })
 
@@ -511,13 +504,7 @@ export default function CustomerLedgerPage() {
     queryKey: ['customer-receipts', selectedParty?.id],
     staleTime: 0,
     refetchOnMount: 'always',
-    queryFn: () => fetchPartyReceipts(Number(selectedParty?.id), { deleted_filter: 'all' }),
-    enabled: Boolean(selectedParty?.id),
-  })
-
-  const receiptAdjustmentsQ = useQuery<ReceiptBillAdjustment[], Error>({
-    queryKey: ['customer-receipt-adjustments', selectedParty?.id],
-    queryFn: () => fetchReceiptAdjustments(Number(selectedParty?.id)),
+    queryFn: () => fetchPartyReceipts(Number(selectedParty?.id), { deleted_filter: 'all', directory_loaded: true }),
     enabled: Boolean(selectedParty?.id),
   })
 
@@ -686,7 +673,7 @@ export default function CustomerLedgerPage() {
   })
 
   const ledgerRows = ledgerQ.data || []
-  const openBills = openBillsQ.data || []
+  const openBills = useMemo(() => (ledgerQ.data || []).filter(row => row.outstanding_amount > 0), [ledgerQ.data])
   const receiptEntryBills = useMemo(
     () => [
       ...openBills.map((bill) => ({ ...bill, party_id: selectedParty?.id, customer_name: selectedParty?.name })),
@@ -701,7 +688,9 @@ export default function CustomerLedgerPage() {
   const returnRows = returnsQ.data || []
   const exchangeRows = returnRows.filter((row) => Boolean(row.exchange_id))
   const receipts = receiptsQ.data || []
-  const adjustments = receiptAdjustmentsQ.data || []
+  const adjustments = useMemo(() => (receiptsQ.data || [])
+    .filter(row => !row.is_deleted).flatMap(row => row.adjustments || [])
+    .sort((a, b) => b.id - a.id), [receiptsQ.data])
   const totalOutstanding = ledgerRows.reduce((sum, row) => sum + Number(row.outstanding_amount || 0), 0)
   const totalReturnCredit = returnRows.reduce((sum, row) => sum + Number(row.credit_amount || 0), 0)
   const totalReturnRefund = returnRows.reduce((sum, row) => sum + Number(row.refund_cash || 0) + Number(row.refund_online || 0), 0)
@@ -867,10 +856,28 @@ export default function CustomerLedgerPage() {
   const receiptHistoryOnAccountTotal = activeReceiptHistory.reduce((sum, row) => sum + Number(row.onAccount || 0), 0)
   const openingBalance = signedPartyOpening(selectedParty)
   const closingBalance = customerClosingBalance(openingBalance, totalOutstanding, receiptHistoryOnAccountTotal)
-  const balanceSources = [ledgerQ, openBillsQ, receiptsQ]
-  const balanceError = balanceSources.some(query => query.isError)
-  const balanceIsLoading = balanceError || balanceSources.some(query => query.isPending || query.isFetching)
-  const balanceStatus = balanceError ? 'Unavailable' : 'Loading…'
+  const balanceSources = [
+    { name: 'opening balance', query: partiesQ },
+    { name: 'bills', query: ledgerQ },
+    { name: 'receipts and advances', query: receiptsQ },
+  ]
+  const failedSources = balanceSources.filter(({ query }) => query.isError && !query.isFetching)
+  const balanceError = failedSources.length > 0
+  const balanceIsLoading = balanceError || balanceSources.some(({ query }) => query.isPending || query.isFetching)
+  // Never reuse a previous failure's snapshot after a payment or a customer change.
+  const recoveryQ = useQuery({
+    queryKey: ['customer-ledger', selectedParty?.id, 'closing-balance',
+      ...balanceSources.map(({ query }) => Math.max(query.errorUpdatedAt, query.dataUpdatedAt))],
+    queryFn: () => fetchClosingBalance(Number(selectedParty?.id)),
+    enabled: Boolean(selectedParty?.id) && balanceError,
+    staleTime: 0,
+    gcTime: 0,
+  })
+  const recovered = balanceError && recoveryQ.isSuccess && !recoveryQ.isFetching
+  const displayedClosing = recovered ? recoveryQ.data : closingBalance
+  const balanceStatus = balanceError ? 'Retry needed' : 'Loading…'
+  const billStatus = ledgerQ.isFetching || ledgerQ.isPending ? 'Loading…' : ledgerQ.isError ? 'Retry needed' : null
+  const receiptStatus = receiptsQ.isFetching || receiptsQ.isPending ? 'Loading…' : receiptsQ.isError ? 'Retry needed' : null
   const actualRefundableAdvance = round2(Math.max(0, -closingBalance))
   const refundableForReceipt = (row: ReceiptHistoryRow | null | undefined) => round2(
     row?.mode === 'credit'
@@ -1396,7 +1403,7 @@ export default function CustomerLedgerPage() {
         </Stack>
         <Stack direction={{ xs: 'column', sm: 'row' }} gap={1} flexWrap="wrap"
           sx={{ maxWidth: '100%', '& .MuiButton-root': { maxWidth: '100%', overflowWrap: 'anywhere' } }}>
-          <Button variant="contained" onClick={openReceiptDialog} disabled={!selectedParty}>
+          <Button variant="contained" onClick={openReceiptDialog} disabled={!selectedParty || balanceIsLoading}>
             Record Receipt
           </Button>
           <Tooltip title={availableCustomerCredits.length > 0 ? 'Apply exchange credit to outstanding bills' : 'No customer credit is available'} arrow>
@@ -1408,7 +1415,7 @@ export default function CustomerLedgerPage() {
                   if (availableCustomerCredits.length === 1) openApplyAdvance(availableCustomerCredits[0])
                   else { setAdvancePickerKind('credit'); setAdvancePickerOpen(true) }
                 }}
-                disabled={!selectedParty || availableCustomerCredits.length === 0}
+                disabled={!selectedParty || balanceIsLoading || availableCustomerCredits.length === 0}
               >
                 Adjust Customer Credit
               </Button>
@@ -1424,7 +1431,7 @@ export default function CustomerLedgerPage() {
               <Button
                 variant="outlined"
                 onClick={() => { setAdvancePickerKind('advance'); setAdvancePickerOpen(true) }}
-                disabled={!selectedParty || availableCashAdvances.length === 0}
+                disabled={!selectedParty || balanceIsLoading || availableCashAdvances.length === 0}
               >
                 Adjust Advance
               </Button>
@@ -1496,20 +1503,24 @@ export default function CustomerLedgerPage() {
                   </Typography>
                 </Box>
 
-                <Box sx={{ borderLeft: '4px solid', borderColor: `${balanceChipColor(closingBalance)}.main`, pl: 1.5 }}>
+                <Box sx={{ borderLeft: '4px solid', borderColor: `${balanceChipColor(displayedClosing)}.main`, pl: 1.5 }}>
                   <Typography variant="caption" color="text.secondary" fontWeight={900}>
                     CL Balance
                   </Typography>
-                  <Typography fontWeight={900} fontSize={20} color={`${balanceChipColor(closingBalance)}.main`}>
-                    {balanceIsLoading ? balanceStatus : signedBalanceLabel(closingBalance)}
+                  <Typography fontWeight={900} fontSize={20} color={`${balanceChipColor(displayedClosing)}.main`}>
+                    {!balanceIsLoading || recovered ? signedBalanceLabel(displayedClosing)
+                      : balanceError && recoveryQ.isError ? 'Retry needed' : 'Checking…'}
                   </Typography>
                 </Box>
               </Box>
             </Stack>
 
             {balanceError ? (
-              <Alert severity="error" action={<Button onClick={() => void refreshLedgerQueries()}>Retry</Button>}>
-                Could not verify the customer balance.
+              <Alert severity="error" action={<Button onClick={() => failedSources.forEach(({ query }) => void query.refetch())}>Retry</Button>}>
+                Could not load {failedSources.map(source => source.name).join(', ')}.
+                {recovered ? ' Closing balance verified separately. Retry to load details.'
+                  : recoveryQ.isError ? ' Could not verify the closing balance. Retry or check the local server.'
+                  : ' Checking the closing balance separately…'}
               </Alert>
             ) : !balanceIsLoading && (
               <Typography variant="body2" sx={{ px: 2, py: 1 }}>
@@ -1532,11 +1543,11 @@ export default function CustomerLedgerPage() {
               }}
             >
               {[
-                { label: 'Outstanding', value: balanceIsLoading ? balanceStatus : `Rs ${money(totalOutstanding)}`, color: totalOutstanding > 0 ? 'error.main' : 'success.main' },
-                { label: 'Unused Advance', value: balanceIsLoading ? balanceStatus : `Rs ${money(unusedAdvance)}`, color: unusedAdvance > 0 ? 'info.main' : 'text.primary' },
-                { label: 'Receipts', value: `Rs ${money(receiptHistoryTotal)}`, color: 'success.main' },
+                { label: 'Outstanding', value: billStatus ?? `Rs ${money(totalOutstanding)}`, color: totalOutstanding > 0 ? 'error.main' : 'success.main' },
+                { label: 'Unused Advance', value: receiptStatus ?? `Rs ${money(unusedAdvance)}`, color: unusedAdvance > 0 ? 'info.main' : 'text.primary' },
+                { label: 'Receipts', value: receiptStatus ?? `Rs ${money(receiptHistoryTotal)}`, color: 'success.main' },
                 { label: 'Returns', value: `Rs ${money(totalReturnCredit + totalReturnRefund)}`, color: 'warning.main' },
-                { label: 'Open Bills', value: balanceIsLoading ? balanceStatus : String(openBills.length), color: 'primary.main' },
+                { label: 'Open Bills', value: billStatus ?? String(openBills.length), color: 'primary.main' },
               ].map((item) => (
                 <Box key={item.label}>
                   <Typography variant="caption" color="text.secondary" fontWeight={800}>
@@ -1558,8 +1569,8 @@ export default function CustomerLedgerPage() {
         onToggle={() => toggleSection('openBills')}
         summary={
           <>
-            <Chip size="small" variant="outlined" label={`${openBills.length} open`} sx={{ fontWeight: 800 }} />
-            <Chip size="small" color={totalOutstanding > 0 ? 'error' : 'success'} label={`Pending Rs ${money(totalOutstanding)}`} sx={{ fontWeight: 800 }} />
+            <Chip size="small" variant="outlined" label={billStatus ?? `${openBills.length} open`} sx={{ fontWeight: 800 }} />
+            <Chip size="small" color={totalOutstanding > 0 ? 'error' : 'success'} label={billStatus ?? `Pending Rs ${money(totalOutstanding)}`} sx={{ fontWeight: 800 }} />
           </>
         }
       >
@@ -1644,7 +1655,7 @@ export default function CustomerLedgerPage() {
                 <tr>
                   <td colSpan={10}>
                     <Box p={2} color="text.secondary">
-                      {selectedParty ? 'No open bills for this customer.' : 'Select a customer to view open bills.'}
+                      {selectedParty ? billStatus ?? 'No open bills for this customer.' : 'Select a customer to view open bills.'}
                     </Box>
                   </td>
                 </tr>
@@ -1665,8 +1676,8 @@ export default function CustomerLedgerPage() {
         onToggle={() => toggleSection('billLedger')}
         summary={
           <>
-            <Chip size="small" variant="outlined" label={`${ledgerRows.length} bills`} sx={{ fontWeight: 800 }} />
-            <Chip size="small" color={totalOutstanding > 0 ? 'error' : 'success'} label={`Outstanding Rs ${money(totalOutstanding)}`} sx={{ fontWeight: 800 }} />
+            <Chip size="small" variant="outlined" label={billStatus ?? `${ledgerRows.length} bills`} sx={{ fontWeight: 800 }} />
+            <Chip size="small" color={totalOutstanding > 0 ? 'error' : 'success'} label={billStatus ?? `Outstanding Rs ${money(totalOutstanding)}`} sx={{ fontWeight: 800 }} />
           </>
         }
       >
@@ -1750,7 +1761,7 @@ export default function CustomerLedgerPage() {
                 <tr>
                   <td colSpan={9}>
                     <Box p={2} color="text.secondary">
-                      {selectedParty ? 'No debtor ledger rows for this customer yet.' : 'Select a customer to view the ledger.'}
+                      {selectedParty ? billStatus ?? 'No debtor ledger rows for this customer yet.' : 'Select a customer to view the ledger.'}
                     </Box>
                   </td>
                 </tr>
@@ -2108,7 +2119,7 @@ export default function CustomerLedgerPage() {
                 <tr>
                   <td colSpan={11}>
                     <Box p={2} color="text.secondary">
-                      {selectedParty ? 'No receipts recorded for this customer yet.' : 'Select a customer to view receipts.'}
+                      {selectedParty ? receiptStatus ?? 'No receipts recorded for this customer yet.' : 'Select a customer to view receipts.'}
                     </Box>
                   </td>
                 </tr>

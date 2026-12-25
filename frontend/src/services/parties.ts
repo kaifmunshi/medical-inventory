@@ -44,8 +44,14 @@ export async function deleteParty(id: number): Promise<void> {
   await api.delete(`/parties/${id}`)
 }
 
-export async function fetchDebtorLedger(partyId: number): Promise<DebtorLedgerRow[]> {
-  const res = await api.get<DebtorLedgerRow[]>(`/parties/${partyId}/debtor-ledger`)
+export async function fetchClosingBalance(partyId: number): Promise<number> {
+  const { data } = await api.get<{ closing_balance: number }>(`/parties/${partyId}/closing-balance`)
+  if (!Number.isFinite(data?.closing_balance)) throw new Error('Invalid closing balance')
+  return data.closing_balance
+}
+
+export async function fetchDebtorLedger(partyId: number, directoryLoaded = false): Promise<DebtorLedgerRow[]> {
+  const res = await api.get<DebtorLedgerRow[]>(`/parties/${partyId}/debtor-ledger`, { params: { directory_loaded: directoryLoaded } })
   return res.data
 }
 
@@ -54,12 +60,13 @@ export async function fetchOpenBills(partyId: number): Promise<OpenBill[]> {
   return res.data
 }
 
-export async function fetchCustomerReturns(partyId: number): Promise<CustomerReturnLedgerRow[]> {
-  const res = await api.get<CustomerReturnLedgerRow[]>(`/parties/${partyId}/returns`)
+export async function fetchCustomerReturns(partyId: number, directoryLoaded = false): Promise<CustomerReturnLedgerRow[]> {
+  const res = await api.get<CustomerReturnLedgerRow[]>(`/parties/${partyId}/returns`, { params: { directory_loaded: directoryLoaded } })
   return res.data
 }
 
 export async function fetchPartyReceipts(partyId: number, params?: {
+  directory_loaded?: boolean
   deleted_filter?: 'active' | 'deleted' | 'all'
 }): Promise<PartyReceipt[]> {
   const res = await api.get<PartyReceipt[]>(`/parties/${partyId}/receipts`, { params })

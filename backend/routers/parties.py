@@ -144,12 +144,16 @@ def _recalculate_bill_payment_state(session, bill: Bill) -> None:
             BillPayment.is_deleted == False,  # noqa: E712
         )
     ).all()
-    receipt_payments = [payment for payment in payments if not bool(getattr(payment, "is_writeoff", False))]
-    writeoff_payments = [payment for payment in payments if bool(getattr(payment, "is_writeoff", False))]
-
     exchange = session.exec(
         select(ExchangeRecord).where(ExchangeRecord.new_bill_id == int(bill.id or 0))
     ).first()
+    _apply_bill_payment_state(session, bill, payments, exchange)
+
+
+def _bill_totals(bill, payments, exchange):
+    receipt_payments = [payment for payment in payments if not bool(getattr(payment, "is_writeoff", False))]
+    writeoff_payments = [payment for payment in payments if bool(getattr(payment, "is_writeoff", False))]
+
     exchange_cash = _round2(_as_float(exchange.payment_cash)) if exchange else 0.0
     exchange_online = _round2(_as_float(exchange.payment_online)) if exchange else 0.0
     exchange_settled_by_return = _round2(
@@ -168,9 +172,14 @@ def _recalculate_bill_payment_state(session, bill: Bill) -> None:
     ))
     total_paid = _round2(exchange_settled_by_return + total_cash + total_online + total_credit)
     total_writeoff = _round2(sum(_as_float(getattr(payment, "writeoff_amount", 0.0)) for payment in writeoff_payments))
+    return total_cash, total_online, total_paid, total_writeoff
+
+
+def _apply_bill_payment_state(session, bill, payments, exchange):
+    total_cash, total_online, total_paid, total_writeoff = _bill_totals(bill, payments, exchange)
     bill_total = _round2(_as_float(bill.total_amount))
     covered = _round2(total_paid + total_writeoff)
-
+    receipt_payments = [payment for payment in payments if not payment.is_writeoff]
     remaining_credit = _round2(max(0.0, bill_total - covered))
     for payment in receipt_payments:
         if str(getattr(payment, "note", "") or "").strip().lower() != "auto: payment at bill creation":
@@ -216,9 +225,28 @@ def _recalculate_bill_payment_state(session, bill: Bill) -> None:
         bill.is_credit = False
 
 
+def _bill_inputs(session, bills):
+    # Keep each IN clause below the variable limit on older SQLite builds.
+    for start in range(0, len(bills), 400):
+        batch = bills[start:start + 400]
+        ids = [bill.id for bill in batch]
+        payments = {}
+        for row in session.exec(select(BillPayment).where(
+            BillPayment.bill_id.in_(ids), BillPayment.is_deleted.is_(False)
+        ).order_by(BillPayment.id)):
+            payments.setdefault(row.bill_id, []).append(row)
+        exchanges = {}
+        for row in session.exec(select(ExchangeRecord).where(
+            ExchangeRecord.new_bill_id.in_(ids)
+        ).order_by(ExchangeRecord.id)):
+            exchanges.setdefault(row.new_bill_id, row)
+        for bill in batch:
+            yield bill, payments.get(bill.id, []), exchanges.get(bill.id)
+
+
 def _sync_bill_payment_states(session, bills: List[Bill]) -> None:
     changed = False
-    for bill in bills:
+    for bill, payments, exchange in _bill_inputs(session, bills):
         before = (
             _round2(_as_float(getattr(bill, "payment_cash", 0.0))),
             _round2(_as_float(getattr(bill, "payment_online", 0.0))),
@@ -228,7 +256,7 @@ def _sync_bill_payment_states(session, bills: List[Bill]) -> None:
             bool(getattr(bill, "is_credit", False)),
             getattr(bill, "paid_at", None),
         )
-        _recalculate_bill_payment_state(session, bill)
+        _apply_bill_payment_state(session, bill, payments, exchange)
         after = (
             _round2(_as_float(getattr(bill, "payment_cash", 0.0))),
             _round2(_as_float(getattr(bill, "payment_online", 0.0))),
@@ -755,10 +783,36 @@ def deactivate_party(party_id: int) -> Response:
         return Response(status_code=204)
 
 
-@router.get("/{party_id}/debtor-ledger", response_model=List[DebtorLedgerRow])
-def debtor_ledger(party_id: int) -> List[DebtorLedgerRow]:
+@router.get("/{party_id}/closing-balance")
+def debtor_closing_balance(party_id: int):
+    """Read one SQLite snapshot independently of detailed history and its repairs."""
     with get_session() as session:
-        _sync_customer_debtor_parties(session)
+        session.exec(text("BEGIN"))
+        party = session.get(Party, party_id)
+        if not party or party.party_group != "SUNDRY_DEBTOR":
+            raise HTTPException(status_code=404, detail="Debtor party not found")
+        name = _party_customer_name(session, party)
+        bills = session.exec(select(Bill).where(
+            Bill.is_deleted.is_(False), _bill_matches_party_expr(party, name)
+        )).all()
+        outstanding = 0.0
+        for bill, payments, exchange in _bill_inputs(session, bills):
+            _, _, paid, written_off = _bill_totals(bill, payments, exchange)
+            outstanding += _round2(max(0.0, bill.total_amount - paid - written_off))
+        advances = session.exec(select(func.sum(PartyReceipt.unallocated_amount)).where(
+            PartyReceipt.party_id == party_id, PartyReceipt.is_deleted.is_(False)
+        )).one() or 0.0
+        opening = party.opening_balance or 0.0
+        if party.opening_balance_type == "CR":
+            opening = -opening
+        return {"closing_balance": _round2(opening + outstanding - advances)}
+
+
+@router.get("/{party_id}/debtor-ledger", response_model=List[DebtorLedgerRow])
+def debtor_ledger(party_id: int, directory_loaded: bool = False) -> List[DebtorLedgerRow]:
+    with get_session() as session:
+        if not directory_loaded:
+            _sync_customer_debtor_parties(session)
         party = session.get(Party, party_id)
         if not party or party.party_group != "SUNDRY_DEBTOR":
             raise HTTPException(status_code=404, detail="Debtor party not found")
@@ -836,9 +890,10 @@ def debtor_open_bills(party_id: int) -> List[OpenBillOut]:
 
 
 @router.get("/{party_id}/returns", response_model=List[CustomerReturnLedgerRow])
-def debtor_returns(party_id: int) -> List[CustomerReturnLedgerRow]:
+def debtor_returns(party_id: int, directory_loaded: bool = False) -> List[CustomerReturnLedgerRow]:
     with get_session() as session:
-        _sync_customer_debtor_parties(session)
+        if not directory_loaded:
+            _sync_customer_debtor_parties(session)
         party = session.get(Party, party_id)
         if not party or party.party_group != "SUNDRY_DEBTOR":
             raise HTTPException(status_code=404, detail="Debtor party not found")
@@ -917,9 +972,11 @@ def debtor_returns(party_id: int) -> List[CustomerReturnLedgerRow]:
 def list_party_receipts(
     party_id: int,
     deleted_filter: str = Query("active", pattern="^(active|deleted|all)$"),
+    directory_loaded: bool = False,
 ) -> List[PartyReceiptOut]:
     with get_session() as session:
-        _sync_customer_debtor_parties(session)
+        if not directory_loaded:
+            _sync_customer_debtor_parties(session)
         party = session.get(Party, party_id)
         if not party or party.party_group != "SUNDRY_DEBTOR":
             raise HTTPException(status_code=404, detail="Debtor party not found")

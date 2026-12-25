@@ -13,7 +13,8 @@ import EnterKeyDefaultAction from './components/ui/EnterKeyDefaultAction'
 const client = new QueryClient({
   defaultOptions: {
     queries: {
-      // ✅ feels smoother on slow networks
+      // The local server remains reachable when Windows reports no internet.
+      networkMode: 'always',
       refetchOnWindowFocus: false,
       staleTime: 30_000,
       // Large ledger/report responses should not accumulate as users move

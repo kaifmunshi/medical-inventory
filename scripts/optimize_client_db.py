@@ -8,17 +8,17 @@ import sys
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-from backend.db import DB_FILE
+from backend.db_path import resolve_db_file
 
 
 def main() -> None:
-    db_path = Path(DB_FILE).resolve()
+    db_path = resolve_db_file()
     if not db_path.exists():
         raise SystemExit(f"Database not found: {db_path}")
 
     backup_dir = db_path.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     backup_path = backup_dir / f"{db_path.stem}.before_performance_update_{stamp}{db_path.suffix}"
 
     with sqlite3.connect(str(db_path), timeout=30) as source:

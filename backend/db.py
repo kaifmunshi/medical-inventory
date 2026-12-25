@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,6 +17,9 @@ DB_FILE = resolve_db_file()
 STARTUP_HEALTH = check_database(DB_FILE)
 if STARTUP_HEALTH["status"] not in {"ok", "missing"}:
     print("Local database check:", STARTUP_HEALTH, flush=True)
+
+if os.environ.get("MEDICAL_CLIENT_START") == "1" and STARTUP_HEALTH["status"] not in ("ok", "review"):
+    raise RuntimeError("Client database missing or unreadable. Startup stopped before migrations.")
 
 DB_FILE.parent.mkdir(parents=True, exist_ok=True)
 
